@@ -108,7 +108,7 @@ func TestWave3StatusLookupFailurePreservesRead(t *testing.T) {
 
 func TestWave3CommentTimeAndInlineAuto(t *testing.T) {
 	id := uuid.New().String()
-	body := "[fiddler] ✅ completed\nextra log"
+	body := "[runner] ✅ completed\nextra log"
 	s := compactTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/comments") {
 			c := wave2Comment("c", body, true)
@@ -126,7 +126,7 @@ func TestWave3CommentTimeAndInlineAuto(t *testing.T) {
 		c := callGetTaskCompact(t, s, args)["comments"].([]any)[0].(map[string]any)
 		want := body
 		if mode == "default" {
-			want = "[fiddler] ✅ completed"
+			want = "[runner] ✅ completed"
 		}
 		if c["body"] != want {
 			t.Errorf("%s body wrong", mode)
@@ -143,8 +143,8 @@ func TestWave3CommentTimeAndInlineAuto(t *testing.T) {
 		}
 	}
 	// Operational warnings and regular decisions must never be treated as a completion log.
-	s2 := newCommentsTestServer(t, []map[string]any{wave2Comment("c", "[fiddler] warning\n❓ Blocking @pavel: ask", false)})
-	if callListComments(t, s2, map[string]any{"task_id": id})["items"].([]any)[0].(map[string]any)["body"] != "[fiddler] warning\n❓ Blocking @pavel: ask" {
+	s2 := newCommentsTestServer(t, []map[string]any{wave2Comment("c", "[runner] warning\n❓ Blocking @alice: ask", false)})
+	if callListComments(t, s2, map[string]any{"task_id": id})["items"].([]any)[0].(map[string]any)["body"] != "[runner] warning\n❓ Blocking @alice: ask" {
 		t.Error("warning summarized")
 	}
 }
@@ -199,7 +199,7 @@ func TestWave3AfterWalkFiltersBeforePaging(t *testing.T) {
 }
 
 func TestWave3AutoSummaryAndEscape(t *testing.T) {
-	for _, prefix := range []string{"[fiddler] ✅ completed", "[balancer] assigned", "🔀 **fleet-balancer сменил исполнителя: alice → bob**", "INTAKE: accepted", "🔀 INTAKE-DECOMPOSE", "🔼 INTAKE-PROMOTE", "🏁 INTAKE-PARENT-CLOSE"} {
+	for _, prefix := range []string{"[runner] ✅ completed", "[balancer] assigned", "🔀 **fleet-balancer сменил исполнителя: alice → bob**", "INTAKE: accepted", "🔀 INTAKE-DECOMPOSE", "🔼 INTAKE-PROMOTE", "🏁 INTAKE-PARENT-CLOSE"} {
 		t.Run(prefix, func(t *testing.T) {
 			body := prefix + "\nsecond line\nthird line"
 			s := newCommentsTestServer(t, []map[string]any{wave2Comment("auto", body, false), wave2Comment("human", "Decision\n"+strings.Repeat("x", 2000), false)})

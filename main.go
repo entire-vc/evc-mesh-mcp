@@ -1,17 +1,21 @@
 package main
 
 import (
+	"container/list"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
-	"path/filepath"
+	"os/signal"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	mcpserver "github.com/entire-vc/evc-mesh-mcp/internal/mcp"
@@ -231,7 +235,9 @@ func main() {
 			Profile:    profile,
 			LocalFiles: true,
 			// One stdio process serves one client session.
-			SessionReadCache: true,
+			SessionReadCache:       true,
+			SharedResultCapability: os.Getenv("MESH_MCP_SHARED_RESULT_CAPABILITY") == "1",
+			SharedResultExposure:   os.Getenv("MESH_MCP_SHARED_RESULT_EXPOSURE") == "1",
 		}
 
 		srv := mcpserver.NewServer(cfg)
@@ -241,77 +247,26 @@ func main() {
 		}
 
 	case "sse":
-		// Public origin this instance is reachable at, if any. Resolved here
-		// (rather than down where it was previously only used for the SSE
-		// `endpoint` event) because agentSessionCache/serverRegistry below
-		// also need it: their RESTClients dial apiURL directly (typically a
-		// colocated loopback address), and without a forwarded-origin header
-		// the backend echoes that loopback address back into every task/doc
-		// URL it hands an SSE client.
 		publicURL := strings.TrimSpace(os.Getenv("MESH_MCP_PUBLIC_URL"))
+		trusted := parseTrustedProxies(os.Getenv("MESH_MCP_TRUSTED_PROXIES"))
 
-		// SSE mode: per-connection authentication via HTTP headers/query params.
-		// Create session cache that authenticates via REST API.
 		sessionCache := newAgentSessionCache(apiURL, publicURL)
+		defer sessionCache.Close()
 
-		// The Mesh API is the OAuth authorization server; this process is only
-		// the resource server. See oauth_resource.go.
-		oauth := newOAuthResources(publicURL, os.Getenv("MESH_MCP_OAUTH_ISSUER"))
+		oauth := newOAuthResourcesWithTrustedProxies(publicURL, os.Getenv("MESH_MCP_OAUTH_ISSUER"), trusted)
 		oauth.warnIfMisconfigured()
 
-		// Per-IP budget for authentication attempts against a not-yet-cached
-		// key, shared across /sse, /core/sse, /mcp and /mcp/core — see
-		// ipRateLimiter's doc comment (ratelimit.go) for why this exists.
-		authLimiter := newIPRateLimiter(envIntOrDefault("MESH_MCP_AUTH_FAIL_RPM", defaultAuthFailRPM))
+		authLimiter := newIPRateLimiterWithTrustedProxies(envIntOrDefault("MESH_MCP_AUTH_FAIL_RPM", defaultAuthFailRPM), trusted)
+		defer authLimiter.Close()
 
-		// For SSE mode, create a server without a static session.
-		// Per-connection sessions are injected via the SSE context function.
-		// The server's RESTClient will be overridden per-connection via context,
-		// so we create a placeholder server — the actual REST client is per-connection.
-		//
-		// Since the mcp-go Server holds the RESTClient, we create a single server
-		// that reads the session from context. The RESTClient in the server is
-		// unused for SSE mode — handlers use the agent key from the session context
-		// combined with the configured API URL.
-		//
-		// For SSE multi-agent: each connection's agent key is authenticated once,
-		// and the session (including agent ID and workspace) is stored in context.
-		// The shared RESTClient uses no default agent key (will be set per-request
-		// via context-level agent key injection).
-		//
-		// Implementation note: the shared RESTClient will not work for multi-agent
-		// SSE since it has a single agent key. Instead, we cache a RESTClient per
-		// agent key and inject it into context via ContextWithRESTClient.
-		//
-		// We create the base server with an empty agent key; per-connection REST
-		// clients are stored in the session cache and accessed via context.
-
-		// We need a server with per-session REST clients for SSE mode.
-		// Use a server registry: map agentKey -> *Server.
 		srvRegistry := &serverRegistry{
 			apiURL:    apiURL,
 			publicURL: publicURL,
 		}
 
-		// Build a "router" server that dispatches to per-agent servers.
-		// Since mcp-go SSE doesn't support per-connection server selection,
-		// we create ONE shared server but override the RESTClient per request
-		// by storing it in the context. The Server.getRESTClient() will read it.
-		//
-		// Simplification: use a single shared server with a per-request REST client
-		// stored in context. Add a restClientKey to context for SSE mode.
-
-		// Create a shared REST client (unused directly for tool calls — per-agent
-		// clients are injected via context above; NewServer just needs one to
-		// build a valid ServerConfig).
 		sharedRestClient := mcpserver.NewRESTClient(apiURL, "")
 		sharedRestClient.SetForwardedOrigin(publicURL)
 
-		// Two servers, two profiles: full (default, backward compatible — every
-		// existing client connects here) and core (a lighter tool set for
-		// lightweight/embedded agents). This mirrors the main server's
-		// already-deployed dual-profile SSE setup, so a single deployment can run this
-		// binary instead of maintaining a second copy of the same MCP tools.
 		fullSrv := mcpserver.NewServer(mcpserver.ServerConfig{
 			RESTClient: sharedRestClient,
 			Profile:    mcpserver.ProfileFull,
@@ -331,156 +286,24 @@ func main() {
 		}
 		addr := host + ":" + port
 
-		// Shared SSE context function: injects the authenticated agent session
-		// and per-agent REST client. Used by both profile servers — which
-		// profile a connection lands on is decided by which mux route it hit,
-		// not by anything in this function.
-		sseContextFunc := func(ctx context.Context, r *http.Request) context.Context {
-			key := extractAgentKeyFromRequest(r)
-			if key == "" {
-				log.Printf("SSE request without agent key from %s", r.RemoteAddr)
-				return ctx
-			}
-
-			session, err := sessionCache.GetOrAuthenticate(ctx, key)
-			if err != nil {
-				log.Printf("SSE auth failed for key %s...: %v", safeKeyPrefix(key), err)
-				return ctx
-			}
-
-			// Inject per-agent REST client and session into context.
-			perAgentClient := srvRegistry.GetClient(key)
-			ctx = mcpserver.ContextWithSession(ctx, session)
-			ctx = mcpserver.ContextWithRESTClient(ctx, perAgentClient)
-			return ctx
+		metricsListen := strings.TrimSpace(os.Getenv("MESH_MCP_METRICS_LISTEN"))
+		metricsToken, err := resolveMetricsToken()
+		if err != nil {
+			log.Fatalf("Metrics configuration error: %v", err)
 		}
-
-		// sseOpts builds the option list for one profile's SSE server.
-		// advertiseOptions decides which URL/path the `endpoint` event hands
-		// back to the client — see its doc comment for why that is not simply
-		// derived from the listen address. A fresh slice per call: appending to
-		// one shared slice would let the two servers share a backing array.
-		sseOpts := func(basePath string) []sdkserver.SSEOption {
-			opts := []sdkserver.SSEOption{
-				sdkserver.WithKeepAlive(true),
-				sdkserver.WithSSEContextFunc(sseContextFunc),
-			}
-			return append(opts, advertiseOptions(publicURL, basePath)...)
-		}
-
-		fullSSE := sdkserver.NewSSEServer(fullSrv.MCPServer(), sseOpts("")...)
-		coreSSE := sdkserver.NewSSEServer(coreSrv.MCPServer(), sseOpts(coreBasePath)...)
-
-		// Start periodic flush of read-counter to disk (every 5 minutes).
-		// Tracked on the full-profile server only: it is the backward-compatible
-		// default every existing client already connects to, so this preserves
-		// today's counter semantics unchanged. The core profile is a brand-new
-		// endpoint on this binary and does not feed the same counter file —
-		// giving it independent accounting (or merging the two) is follow-up
-		// work, not something this change claims to have done.
 		counterFile := readCounterFilePath()
-		go func() {
-			ticker := time.NewTicker(5 * time.Minute)
-			defer ticker.Stop()
-			for range ticker.C {
-				if err := fullSrv.ReadCounter.WriteFile(counterFile); err != nil {
-					log.Printf("read-counter flush error: %v", err)
-				}
-			}
-		}()
 
-		mux := http.NewServeMux()
-
-		// Full profile (default, backward compatible): /sse and /message.
-		mux.HandleFunc("/sse", func(w http.ResponseWriter, r *http.Request) {
-			key := extractAgentKeyFromRequest(r)
-			if key == "" {
-				http.Error(w, "Missing agent key: provide Authorization: Bearer <OAuth access token or agk_ key>, X-Agent-Key header, or ?agent_key query param", http.StatusUnauthorized)
-				return
-			}
-			if refuseOAuthOnSSE(w, key) {
-				return
-			}
-			if !sessionCache.peekValid(key) && !checkAuthRateLimit(w, r, authLimiter) {
-				return
-			}
-
-			// Validate the key at connection time to fail fast.
-			_, err := sessionCache.GetOrAuthenticate(r.Context(), key)
-			if err != nil {
-				log.Printf("SSE connection auth failed for key %s...: %v", safeKeyPrefix(key), err)
-				http.Error(w, fmt.Sprintf("Authentication failed: %v", err), http.StatusForbidden)
-				return
-			}
-
-			// Proxy to the real SSE handler.
-			fullSSE.SSEHandler().ServeHTTP(w, r)
+		mux, metricsMux, closeSSE := buildSSEMuxes(sseMuxConfig{
+			publicURL:     publicURL,
+			sessionCache:  sessionCache,
+			authLimiter:   authLimiter,
+			srvRegistry:   srvRegistry,
+			oauth:         oauth,
+			fullSrv:       fullSrv,
+			coreSrv:       coreSrv,
+			metricsListen: metricsListen,
+			metricsToken:  metricsToken,
 		})
-		mux.Handle("/message", fullSSE.MessageHandler())
-
-		// Core profile (lightweight tool set): /core/sse and /core/message.
-		mux.HandleFunc(coreBasePath+"/sse", func(w http.ResponseWriter, r *http.Request) {
-			key := extractAgentKeyFromRequest(r)
-			if key == "" {
-				http.Error(w, "Missing agent key: provide Authorization: Bearer <OAuth access token or agk_ key>, X-Agent-Key header, or ?agent_key query param", http.StatusUnauthorized)
-				return
-			}
-			if refuseOAuthOnSSE(w, key) {
-				return
-			}
-			if !sessionCache.peekValid(key) && !checkAuthRateLimit(w, r, authLimiter) {
-				return
-			}
-
-			// Validate the key at connection time to fail fast.
-			_, err := sessionCache.GetOrAuthenticate(r.Context(), key)
-			if err != nil {
-				log.Printf("SSE core connection auth failed for key %s...: %v", safeKeyPrefix(key), err)
-				http.Error(w, fmt.Sprintf("Authentication failed: %v", err), http.StatusForbidden)
-				return
-			}
-
-			coreSSE.SSEHandler().ServeHTTP(w, r)
-		})
-		mux.Handle(coreBasePath+"/message", coreSSE.MessageHandler())
-
-		// Streamable HTTP transport (the current MCP spec transport), served
-		// next to SSE by the same two profile servers, with the same per-request
-		// agent-key authentication. Stateless: every request carries its key and
-		// is authenticated on its own, so nothing ties a client to one process.
-		//   full profile: /mcp   (public: https://<host>/mcp when the proxy
-		//                         forwards that path unchanged)
-		//   core profile: /core  (public: https://<host>/mcp/core behind the
-		//                         existing /mcp/* prefix-stripping route)
-		streamOpts := []sdkserver.StreamableHTTPOption{
-			sdkserver.WithStateLess(true),
-			sdkserver.WithHTTPContextFunc(sseContextFunc),
-		}
-		fullHTTP := sdkserver.NewStreamableHTTPServer(fullSrv.MCPServer(), streamOpts...)
-		coreHTTP := sdkserver.NewStreamableHTTPServer(coreSrv.MCPServer(), streamOpts...)
-		mux.Handle(streamablePath, requireCredential(sessionCache, authLimiter, "streamable", oauth, profileFull, fullHTTP))
-		mux.Handle(coreBasePath, requireCredential(sessionCache, authLimiter, "streamable core", oauth, profileCore, coreHTTP))
-
-		// OAuth protected-resource metadata (RFC 9728), one document per
-		// profile. Unauthenticated by design: a client reads it to learn how
-		// to authenticate at all.
-		mux.Handle(protectedResourceWellKnown, oauth.handler())
-		mux.Handle(protectedResourceWellKnown+"/", oauth.handler())
-
-		// /read-counter — unauthenticated JSON snapshot for nightly cron / Grafana scrape.
-		mux.HandleFunc("/read-counter", func(w http.ResponseWriter, r *http.Request) {
-			snap := fullSrv.ReadCounter.Snapshot()
-			data, err := json.Marshal(snap)
-			if err != nil {
-				http.Error(w, "marshal error", http.StatusInternalServerError)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write(data)
-		})
-
-		// Prometheus metrics — no auth required (IP-locked via Caddy on :9105).
-		mux.Handle("/metrics", promhttp.Handler())
 
 		log.Printf("Starting MCP SSE server on %s (multi-agent mode)", addr)
 		log.Printf("  Full profile SSE endpoint: %s/sse", dialableURL(publicURL, host, port))
@@ -493,20 +316,420 @@ func main() {
 		} else {
 			log.Printf("  Message endpoint is advertised under MESH_MCP_PUBLIC_URL=%s", publicURL)
 		}
-		log.Printf("  Read counter:     %s/read-counter", dialableURL(publicURL, host, port))
-		log.Printf("  Metrics:          %s/metrics", dialableURL(publicURL, host, port))
-		log.Printf("  Counter file:     %s", counterFile)
+		if metricsMux != nil {
+			log.Printf("  Read counter:     http://%s/read-counter (dedicated metrics listener)", metricsListen)
+			log.Printf("  Metrics:          http://%s/metrics (dedicated metrics listener)", metricsListen)
+		} else {
+			log.Printf("  Read counter:     %s/read-counter", dialableURL(publicURL, host, port))
+			log.Printf("  Metrics:          %s/metrics", dialableURL(publicURL, host, port))
+		}
+		if counterFile != "" {
+			log.Printf("  Counter file:     %s", counterFile)
+		} else {
+			log.Printf("  Counter file:     disabled (MESH_MCP_COUNTER_FILE unset)")
+		}
 		log.Printf("  Auth: Authorization: Bearer <OAuth access token (mot_...) or agk_ key>, X-Agent-Key, or ?agent_key=agk_... (SSE connect only)")
 		log.Printf("  OAuth resource metadata: %s%s", dialableURL(publicURL, host, port), protectedResourceWellKnown)
 
-		httpServer := &http.Server{
-			Addr:    addr,
-			Handler: mux,
+		mainLn, err := net.Listen("tcp", addr)
+		if err != nil {
+			log.Fatalf("MCP SSE listen error on %s: %v", addr, err)
 		}
-		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+
+		var metricsLn net.Listener
+		var metricsServer *http.Server
+		if metricsMux != nil {
+			metricsLn, err = net.Listen("tcp", metricsListen)
+			if err != nil {
+				_ = mainLn.Close()
+				log.Fatalf("Metrics listen error on %s: %v", metricsListen, err)
+			}
+			metricsServer = newMetricsHTTPServer(metricsListen, metricsMux)
+		}
+
+		httpServer := newMainHTTPServer(addr, mux)
+
+		sigCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stopSignals()
+
+		if err := runSSEServers(sigCtx, sseRunConfig{
+			httpServer:    httpServer,
+			mainListener:  mainLn,
+			metricsServer: metricsServer,
+			metricsLn:     metricsLn,
+			closeSSE:      closeSSE,
+			authLimiter:   authLimiter,
+			sessionCache:  sessionCache,
+			readCounter:   fullSrv.ReadCounter,
+			counterFile:   counterFile,
+		}); err != nil {
 			log.Fatalf("MCP SSE server error: %v", err)
 		}
 	}
+}
+
+type sseMuxConfig struct {
+	publicURL     string
+	sessionCache  *agentSessionCache
+	authLimiter   *ipRateLimiter
+	srvRegistry   *serverRegistry
+	oauth         *oauthResources
+	fullSrv       *mcpserver.Server
+	coreSrv       *mcpserver.Server
+	metricsListen string
+	metricsToken  string
+}
+
+func buildSSEMuxes(cfg sseMuxConfig) (mainMux *http.ServeMux, metricsMux *http.ServeMux, closeSSE func()) {
+	sseContextFunc := func(ctx context.Context, r *http.Request) context.Context {
+		key := extractAgentKeyFromRequest(r)
+		if key == "" {
+			log.Printf("SSE request without agent key from %s", r.RemoteAddr)
+			return ctx
+		}
+
+		session, err := cfg.sessionCache.GetOrAuthenticate(ctx, key)
+		if err != nil {
+			log.Printf("SSE auth failed for key %s...: %v", safeKeyPrefix(key), err)
+			return ctx
+		}
+
+		perAgentClient := cfg.srvRegistry.GetClient(key)
+		ctx = mcpserver.ContextWithSession(ctx, session)
+		ctx = mcpserver.ContextWithRESTClient(ctx, perAgentClient)
+		return ctx
+	}
+
+	sseOpts := func(basePath string) []sdkserver.SSEOption {
+		opts := []sdkserver.SSEOption{
+			sdkserver.WithKeepAlive(true),
+			sdkserver.WithSSEContextFunc(sseContextFunc),
+		}
+		return append(opts, advertiseOptions(cfg.publicURL, basePath)...)
+	}
+
+	fullSSE := sdkserver.NewSSEServer(cfg.fullSrv.MCPServer(), sseOpts("")...)
+	coreSSE := sdkserver.NewSSEServer(cfg.coreSrv.MCPServer(), sseOpts(coreBasePath)...)
+
+	mux := http.NewServeMux()
+
+	mux.Handle("/sse", sseConnectHandler(cfg.sessionCache, cfg.authLimiter, "SSE connection", fullSSE.SSEHandler()))
+	mux.Handle("/message", fullSSE.MessageHandler())
+
+	mux.Handle(coreBasePath+"/sse", sseConnectHandler(cfg.sessionCache, cfg.authLimiter, "SSE core connection", coreSSE.SSEHandler()))
+	mux.Handle(coreBasePath+"/message", coreSSE.MessageHandler())
+
+	streamOpts := []sdkserver.StreamableHTTPOption{
+		sdkserver.WithStateLess(true),
+		sdkserver.WithHTTPContextFunc(sseContextFunc),
+	}
+	fullHTTP := sdkserver.NewStreamableHTTPServer(cfg.fullSrv.MCPServer(), streamOpts...)
+	coreHTTP := sdkserver.NewStreamableHTTPServer(cfg.coreSrv.MCPServer(), streamOpts...)
+	mux.Handle(streamablePath, requireCredential(cfg.sessionCache, cfg.authLimiter, "streamable", cfg.oauth, profileFull, fullHTTP))
+	mux.Handle(coreBasePath, requireCredential(cfg.sessionCache, cfg.authLimiter, "streamable core", cfg.oauth, profileCore, coreHTTP))
+
+	mux.Handle(protectedResourceWellKnown, cfg.oauth.handler())
+	mux.Handle(protectedResourceWellKnown+"/", cfg.oauth.handler())
+
+	rcHandler := readCounterHandler(cfg.fullSrv.ReadCounter)
+	promHandler := promhttp.Handler()
+
+	if cfg.metricsListen != "" {
+		metricsMux = http.NewServeMux()
+		metricsMux.Handle("/read-counter", dedicatedMetricsGate(cfg.metricsToken, rcHandler))
+		metricsMux.Handle("/metrics", dedicatedMetricsGate(cfg.metricsToken, promHandler))
+	} else {
+		mux.Handle("/read-counter", metricsGate(cfg.metricsToken, rcHandler))
+		mux.Handle("/metrics", metricsGate(cfg.metricsToken, promHandler))
+	}
+
+	closeSSE = func() {
+		fullSSE.CloseSessions()
+		coreSSE.CloseSessions()
+	}
+
+	return mux, metricsMux, closeSSE
+}
+
+func sseConnectHandler(cache *agentSessionCache, limiter *ipRateLimiter, what string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := extractAgentKeyFromRequest(r)
+		if key == "" {
+			http.Error(w, "Missing agent key: provide Authorization: Bearer <OAuth access token or agk_ key>, X-Agent-Key header, or ?agent_key query param", http.StatusUnauthorized)
+			return
+		}
+		if refuseOAuthOnSSE(w, key) {
+			return
+		}
+		if !cache.peekValid(key) && !checkAuthRateLimit(w, r, limiter) {
+			return
+		}
+
+		if _, err := cache.GetOrAuthenticate(r.Context(), key); err != nil {
+			log.Printf("%s auth failed for key %s...: %v", what, safeKeyPrefix(key), err)
+			http.Error(w, "Authentication failed", http.StatusForbidden)
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+func readCounterHandler(rc *mcpserver.ReadCounter) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		snap := rc.Snapshot()
+		data, err := json.Marshal(snap)
+		if err != nil {
+			http.Error(w, "marshal error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(data)
+	})
+}
+
+func bearerTokenMatches(r *http.Request, token string) bool {
+	if token == "" {
+		return false
+	}
+	auth := r.Header.Get("Authorization")
+	const prefix = "Bearer "
+	if len(auth) <= len(prefix) || !strings.EqualFold(auth[:len(prefix)], prefix) {
+		return false
+	}
+	got := strings.TrimSpace(auth[len(prefix):])
+	if got == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(token)) == 1
+}
+
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	ip, _ := parseRemoteAddrIP(remoteAddr)
+	return ip.IsValid() && ip.IsLoopback()
+}
+
+var forwardedHeaderNames = []string{
+	"X-Forwarded-For",
+	"Forwarded",
+	"X-Real-Ip",
+	"X-Forwarded-Host",
+	"X-Forwarded-Proto",
+	"Via",
+	"True-Client-IP",
+	"CF-Connecting-IP",
+}
+
+func hasForwardedHeaders(r *http.Request) bool {
+	for _, name := range forwardedHeaderNames {
+		if len(r.Header.Values(name)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveMetricsToken() (string, error) {
+	if tok := strings.TrimSpace(os.Getenv("MESH_MCP_METRICS_TOKEN")); tok != "" {
+		return tok, nil
+	}
+	if path := strings.TrimSpace(os.Getenv("MESH_MCP_METRICS_TOKEN_FILE")); path != "" {
+		return readSingleLineTokenFile("MESH_MCP_METRICS_TOKEN_FILE", path)
+	}
+	if tok := strings.TrimSpace(os.Getenv("MESH_METRICS_TOKEN")); tok != "" {
+		return tok, nil
+	}
+	if path := strings.TrimSpace(os.Getenv("MESH_METRICS_TOKEN_FILE")); path != "" {
+		return readSingleLineTokenFile("MESH_METRICS_TOKEN_FILE", path)
+	}
+	return "", nil
+}
+
+func readSingleLineTokenFile(envName, path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("failed to read %s (%s): %w", envName, path, err)
+	}
+	tok := strings.TrimSpace(string(data))
+	if tok == "" {
+		return "", fmt.Errorf("%s (%s) is empty", envName, path)
+	}
+	if strings.ContainsAny(tok, "\r\n") {
+		return "", fmt.Errorf("%s (%s) must contain a single line", envName, path)
+	}
+	return tok, nil
+}
+
+func metricsAccessAllowed(r *http.Request, token string) bool {
+	if bearerTokenMatches(r, token) {
+		return true
+	}
+	return isLoopbackRemoteAddr(r.RemoteAddr) && !hasForwardedHeaders(r)
+}
+
+func metricsGate(token string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !metricsAccessAllowed(r, token) {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func dedicatedMetricsGate(token string, next http.Handler) http.Handler {
+	if token == "" {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !bearerTokenMatches(r, token) {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func newMainHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+		// WriteTimeout is intentionally NOT set on the SSE server because /sse
+		// keeps long-lived streaming connections open; Go's WriteTimeout spans
+		// from the end of request header read to the end of the response write
+		// and would forcibly sever active SSE streams.
+	}
+}
+
+func newMetricsHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+}
+
+type sseRunConfig struct {
+	httpServer      *http.Server
+	mainListener    net.Listener
+	metricsServer   *http.Server
+	metricsLn       net.Listener
+	closeSSE        func()
+	authLimiter     *ipRateLimiter
+	sessionCache    *agentSessionCache
+	readCounter     *mcpserver.ReadCounter
+	counterFile     string
+	flushInterval   time.Duration
+	shutdownTimeout time.Duration
+}
+
+func runSSEServers(ctx context.Context, cfg sseRunConfig) error {
+	flushInterval := cfg.flushInterval
+	if flushInterval <= 0 {
+		flushInterval = 5 * time.Minute
+	}
+	shutdownTimeout := cfg.shutdownTimeout
+	if shutdownTimeout <= 0 {
+		shutdownTimeout = 15 * time.Second
+	}
+
+	if cfg.closeSSE != nil {
+		cfg.httpServer.RegisterOnShutdown(cfg.closeSSE)
+	}
+
+	flushCtx, stopFlush := context.WithCancel(ctx)
+	defer stopFlush()
+
+	var flushDone chan struct{}
+	if cfg.counterFile != "" && cfg.readCounter != nil {
+		flushDone = make(chan struct{})
+		go func() {
+			defer close(flushDone)
+			ticker := time.NewTicker(flushInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-flushCtx.Done():
+					return
+				case <-ticker.C:
+					if err := cfg.readCounter.WriteFile(cfg.counterFile); err != nil {
+						log.Printf("read-counter flush error: %v", err)
+					}
+				}
+			}
+		}()
+	}
+
+	errCh := make(chan error, 2)
+	go func() {
+		err := cfg.httpServer.Serve(cfg.mainListener)
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+	}()
+	if cfg.metricsServer != nil && cfg.metricsLn != nil {
+		go func() {
+			err := cfg.metricsServer.Serve(cfg.metricsLn)
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- err
+			}
+		}()
+	}
+
+	var serveErr error
+	select {
+	case <-ctx.Done():
+		log.Println("Shutdown signal received, stopping MCP HTTP servers...")
+	case serveErr = <-errCh:
+	}
+
+	stopFlush()
+	if cfg.closeSSE != nil {
+		cfg.closeSSE()
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := cfg.httpServer.Shutdown(shutdownCtx); err != nil {
+			log.Printf("HTTP server shutdown error: %v", err)
+			_ = cfg.httpServer.Close()
+		}
+	}()
+	if cfg.metricsServer != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := cfg.metricsServer.Shutdown(shutdownCtx); err != nil {
+				log.Printf("Metrics server shutdown error: %v", err)
+				_ = cfg.metricsServer.Close()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if flushDone != nil {
+		<-flushDone
+	}
+	if cfg.counterFile != "" && cfg.readCounter != nil {
+		if err := cfg.readCounter.WriteFile(cfg.counterFile); err != nil {
+			log.Printf("final read-counter flush error: %v", err)
+		}
+	}
+	cfg.authLimiter.Close()
+	cfg.sessionCache.Close()
+
+	return serveErr
 }
 
 // coreBasePath is the path prefix the lightweight (core-profile) SSE endpoints
@@ -567,7 +790,7 @@ func requireCredential(cache *agentSessionCache, limiter *ipRateLimiter, what st
 			// traffic from a shared egress address starve itself. The budget
 			// exists to bound guessing, so it is charged for rejections only —
 			// below — and merely consulted here.
-			if !cache.peekValid(key) && limiter.over(clientIP(r)) {
+			if !cache.peekValid(key) && limiter.over(limiter.clientIP(r)) {
 				w.Header().Set("Retry-After", "60")
 				http.Error(w, "Too many authentication attempts from this address, retry in a minute", http.StatusTooManyRequests)
 				return
@@ -583,12 +806,12 @@ func requireCredential(cache *agentSessionCache, limiter *ipRateLimiter, what st
 					http.Error(w, "Authentication temporarily unavailable", http.StatusServiceUnavailable)
 					return
 				}
-				limiter.allow(clientIP(r)) // charge the rejection
+				limiter.allow(limiter.clientIP(r)) // charge the rejection
 				challenge(w, r)
 				http.Error(w, "Invalid or expired access token", http.StatusUnauthorized)
 				return
 			}
-			http.Error(w, fmt.Sprintf("Authentication failed: %v", err), http.StatusForbidden)
+			http.Error(w, "Authentication failed", http.StatusForbidden)
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -652,17 +875,11 @@ func dialableURL(publicURL, host, port string) string {
 	return fmt.Sprintf("http://%s:%s", host, port)
 }
 
-// readCounterFilePath returns the path for the read-counter JSON file.
-// Override via MESH_MCP_COUNTER_FILE env var; defaults to ~/.openclaw/metrics/mcp-read-counter.json.
+// readCounterFilePath returns the path for the optional read-counter JSON file
+// from MESH_MCP_COUNTER_FILE. Empty means file flushing is disabled (the
+// in-memory /read-counter endpoint remains active).
 func readCounterFilePath() string {
-	if p := os.Getenv("MESH_MCP_COUNTER_FILE"); p != "" {
-		return p
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "/tmp/mcp-read-counter.json"
-	}
-	return filepath.Join(home, ".openclaw", "metrics", "mcp-read-counter.json")
+	return strings.TrimSpace(os.Getenv("MESH_MCP_COUNTER_FILE"))
 }
 
 // buildSession creates an AgentSession from API response strings.
@@ -746,6 +963,12 @@ const defaultAuthFailCacheTTL = 30 * time.Second
 // MESH_MCP_OAUTH_CACHE_TTL_SEC.
 const defaultOAuthCacheTTL = 60 * time.Second
 
+const (
+	defaultMaxSessionCacheEntries = 4096
+	defaultMaxNegCacheEntries     = 4096
+	defaultMaxRegistryClients     = 1024
+)
+
 // agentSessionCache caches authenticated agent sessions by agent key.
 //
 // Two independent TTLs bound how long an entry is trusted without asking
@@ -755,14 +978,18 @@ const defaultOAuthCacheTTL = 60 * time.Second
 // sessionTTL()/failTTL() rather than caching nothing or everything forever;
 // use newAgentSessionCache to build one from the environment instead.
 type agentSessionCache struct {
-	mu        sync.RWMutex
-	cache     map[string]sessionCacheEntry
-	negCache  map[string]negCacheEntry
-	apiURL    string
-	publicURL string
-	ttl       time.Duration // positive entry TTL; <=0 = use defaultSessionCacheTTL
-	oauthTTL  time.Duration // positive TTL for OAuth access tokens; <=0 = use defaultOAuthCacheTTL
-	negTTL    time.Duration // negative entry TTL; <=0 = use defaultAuthFailCacheTTL
+	mu                 sync.RWMutex
+	cache              map[string]sessionCacheEntry
+	negCache           map[string]negCacheEntry
+	apiURL             string
+	publicURL          string
+	ttl                time.Duration // positive entry TTL; <=0 = use defaultSessionCacheTTL
+	oauthTTL           time.Duration // positive TTL for OAuth access tokens; <=0 = use defaultOAuthCacheTTL
+	negTTL             time.Duration // negative entry TTL; <=0 = use defaultAuthFailCacheTTL
+	maxCacheEntries    int           // <=0 = use defaultMaxSessionCacheEntries
+	maxNegCacheEntries int           // <=0 = use defaultMaxNegCacheEntries
+	stopCh             chan struct{}
+	closeOnce          sync.Once
 }
 
 type sessionCacheEntry struct {
@@ -783,14 +1010,43 @@ type negCacheEntry struct {
 // are removed, via the delete(c.negCache, key) in GetOrAuthenticate).
 func newAgentSessionCache(apiURL, publicURL string) *agentSessionCache {
 	c := &agentSessionCache{
-		apiURL:    apiURL,
-		publicURL: publicURL,
-		ttl:       envDurationMinutes("MESH_MCP_SESSION_CACHE_TTL_MIN", defaultSessionCacheTTL),
-		oauthTTL:  envDurationSeconds("MESH_MCP_OAUTH_CACHE_TTL_SEC", defaultOAuthCacheTTL),
-		negTTL:    envDurationSeconds("MESH_MCP_AUTH_FAIL_CACHE_SEC", defaultAuthFailCacheTTL),
+		apiURL:             apiURL,
+		publicURL:          publicURL,
+		ttl:                envDurationMinutes("MESH_MCP_SESSION_CACHE_TTL_MIN", defaultSessionCacheTTL),
+		oauthTTL:           envDurationSeconds("MESH_MCP_OAUTH_CACHE_TTL_SEC", defaultOAuthCacheTTL),
+		negTTL:             envDurationSeconds("MESH_MCP_AUTH_FAIL_CACHE_SEC", defaultAuthFailCacheTTL),
+		maxCacheEntries:    defaultMaxSessionCacheEntries,
+		maxNegCacheEntries: defaultMaxNegCacheEntries,
+		stopCh:             make(chan struct{}),
 	}
 	go c.evictExpiredLoop()
 	return c
+}
+
+// Close stops the background cache-eviction goroutine cleanly.
+func (c *agentSessionCache) Close() {
+	if c == nil {
+		return
+	}
+	c.closeOnce.Do(func() {
+		if c.stopCh != nil {
+			close(c.stopCh)
+		}
+	})
+}
+
+func (c *agentSessionCache) cacheCap() int {
+	if c.maxCacheEntries > 0 {
+		return c.maxCacheEntries
+	}
+	return defaultMaxSessionCacheEntries
+}
+
+func (c *agentSessionCache) negCacheCap() int {
+	if c.maxNegCacheEntries > 0 {
+		return c.maxNegCacheEntries
+	}
+	return defaultMaxNegCacheEntries
 }
 
 func (c *agentSessionCache) sessionTTL() time.Duration {
@@ -822,23 +1078,94 @@ func (c *agentSessionCache) failTTL() time.Duration {
 	return c.negTTL
 }
 
+func (c *agentSessionCache) sweepExpiredLocked(now time.Time) {
+	for k, e := range c.cache {
+		if !now.Before(e.expiresAt) {
+			delete(c.cache, k)
+		}
+	}
+	for k, e := range c.negCache {
+		if !now.Before(e.expiresAt) {
+			delete(c.negCache, k)
+		}
+	}
+}
+
 func (c *agentSessionCache) evictExpiredLoop() {
 	ticker := time.NewTicker(5 * time.Minute)
 	defer ticker.Stop()
-	for range ticker.C {
-		now := time.Now()
-		c.mu.Lock()
+	for {
+		select {
+		case <-c.stopCh:
+			return
+		case <-ticker.C:
+			now := time.Now()
+			c.mu.Lock()
+			c.sweepExpiredLocked(now)
+			c.mu.Unlock()
+		}
+	}
+}
+
+func (c *agentSessionCache) evictCacheForInsertLocked(key string, now time.Time) {
+	if _, exists := c.cache[key]; exists {
+		return
+	}
+	capLimit := c.cacheCap()
+	if len(c.cache) < capLimit {
+		return
+	}
+	for k, e := range c.cache {
+		if !now.Before(e.expiresAt) {
+			delete(c.cache, k)
+		}
+	}
+	for len(c.cache) >= capLimit {
+		var earliestKey string
+		var earliest time.Time
+		first := true
 		for k, e := range c.cache {
-			if now.After(e.expiresAt) {
-				delete(c.cache, k)
+			if first || e.expiresAt.Before(earliest) {
+				earliestKey = k
+				earliest = e.expiresAt
+				first = false
 			}
 		}
+		if first {
+			break
+		}
+		delete(c.cache, earliestKey)
+	}
+}
+
+func (c *agentSessionCache) evictNegCacheForInsertLocked(key string, now time.Time) {
+	if _, exists := c.negCache[key]; exists {
+		return
+	}
+	capLimit := c.negCacheCap()
+	if len(c.negCache) < capLimit {
+		return
+	}
+	for k, e := range c.negCache {
+		if !now.Before(e.expiresAt) {
+			delete(c.negCache, k)
+		}
+	}
+	for len(c.negCache) >= capLimit {
+		var earliestKey string
+		var earliest time.Time
+		first := true
 		for k, e := range c.negCache {
-			if now.After(e.expiresAt) {
-				delete(c.negCache, k)
+			if first || e.expiresAt.Before(earliest) {
+				earliestKey = k
+				earliest = e.expiresAt
+				first = false
 			}
 		}
-		c.mu.Unlock()
+		if first {
+			break
+		}
+		delete(c.negCache, earliestKey)
 	}
 }
 
@@ -895,11 +1222,13 @@ func (c *agentSessionCache) GetOrAuthenticate(ctx context.Context, key string) (
 		// credential stuck failing for up to failTTL() after Mesh API
 		// recovers.
 		if isCredentialRejection(err) {
+			now := time.Now()
 			c.mu.Lock()
 			if c.negCache == nil {
 				c.negCache = make(map[string]negCacheEntry)
 			}
-			c.negCache[key] = negCacheEntry{err: authErr, expiresAt: time.Now().Add(c.failTTL())}
+			c.evictNegCacheForInsertLocked(key, now)
+			c.negCache[key] = negCacheEntry{err: authErr, expiresAt: now.Add(c.failTTL())}
 			c.mu.Unlock()
 		}
 		return nil, authErr
@@ -915,11 +1244,13 @@ func (c *agentSessionCache) GetOrAuthenticate(ctx context.Context, key string) (
 		return nil, fmt.Errorf("invalid agent data: %w", err)
 	}
 
+	now = time.Now()
 	c.mu.Lock()
 	if c.cache == nil {
 		c.cache = make(map[string]sessionCacheEntry)
 	}
-	c.cache[key] = sessionCacheEntry{session: &session, expiresAt: time.Now().Add(c.entryTTL(key))}
+	c.evictCacheForInsertLocked(key, now)
+	c.cache[key] = sessionCacheEntry{session: &session, expiresAt: now.Add(c.entryTTL(key))}
 	if c.negCache != nil {
 		delete(c.negCache, key)
 	}
@@ -929,12 +1260,27 @@ func (c *agentSessionCache) GetOrAuthenticate(ctx context.Context, key string) (
 	return &session, nil
 }
 
-// serverRegistry caches per-agent REST clients keyed by agent API key.
+// serverRegistry caches per-agent REST clients keyed by agent API key, bounded
+// by maxClients with LRU eviction.
 type serverRegistry struct {
-	mu        sync.RWMutex
-	cache     map[string]*mcpserver.RESTClient
-	apiURL    string
-	publicURL string
+	mu         sync.Mutex
+	cache      map[string]*list.Element
+	lru        *list.List // front = most recently used, back = least recently used
+	maxClients int        // <=0 = use defaultMaxRegistryClients
+	apiURL     string
+	publicURL  string
+}
+
+type registryEntry struct {
+	key    string
+	client *mcpserver.RESTClient
+}
+
+func (r *serverRegistry) clientCap() int {
+	if r.maxClients > 0 {
+		return r.maxClients
+	}
+	return defaultMaxRegistryClients
 }
 
 // GetClient returns a cached REST client for the given agent key, creating one if needed.
@@ -948,24 +1294,39 @@ func (r *serverRegistry) GetClient(key string) *mcpserver.RESTClient {
 		client.SetForwardedOrigin(r.publicURL)
 		return client
 	}
-	r.mu.RLock()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.cache != nil {
-		if client, ok := r.cache[key]; ok {
-			r.mu.RUnlock()
-			return client
+		if elem, ok := r.cache[key]; ok {
+			if r.lru != nil {
+				r.lru.MoveToFront(elem)
+			}
+			return elem.Value.(*registryEntry).client
 		}
 	}
-	r.mu.RUnlock()
 
 	client := mcpserver.NewRESTClient(r.apiURL, key)
 	client.SetForwardedOrigin(r.publicURL)
 
-	r.mu.Lock()
 	if r.cache == nil {
-		r.cache = make(map[string]*mcpserver.RESTClient)
+		r.cache = make(map[string]*list.Element)
 	}
-	r.cache[key] = client
-	r.mu.Unlock()
-
+	if r.lru == nil {
+		r.lru = list.New()
+	}
+	capLimit := r.clientCap()
+	for len(r.cache) >= capLimit {
+		back := r.lru.Back()
+		if back == nil {
+			break
+		}
+		r.lru.Remove(back)
+		if evicted, ok := back.Value.(*registryEntry); ok {
+			delete(r.cache, evicted.key)
+		}
+	}
+	elem := r.lru.PushFront(&registryEntry{key: key, client: client})
+	r.cache[key] = elem
 	return client
 }

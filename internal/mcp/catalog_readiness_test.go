@@ -15,13 +15,17 @@ import (
 func TestEveryToolIsAnnotated(t *testing.T) {
 	// Opt-in legacy aliases are tools too and need annotations when registered.
 	t.Setenv(envLegacyToolAliases, "1")
+	t.Setenv(envLegacyDecisionAlias, "owner_decision")
 	srv := NewServer(ServerConfig{Profile: ProfileFull})
+	// This catalog invariant includes optional tools. Negotiation/default-off
+	// discovery is exercised separately by TestSharedResultCapabilityDiscovery.
+	srv.registerSharedResultTools()
 	tools := srv.MCPServer().ListTools()
 	if len(tools) == 0 {
 		t.Fatal("no tools registered — the check below would pass vacuously")
 	}
 	for name, st := range tools {
-		if _, ok := toolKinds[name]; !ok {
+		if _, ok := toolKindFor(name); !ok {
 			t.Errorf("tool %q has no entry in toolKinds", name)
 			continue
 		}

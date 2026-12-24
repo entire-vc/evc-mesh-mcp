@@ -581,28 +581,67 @@ func TestOAuthResources_Configuration(t *testing.T) {
 
 // With MESH_MCP_PUBLIC_URL unset (server reached directly) the URLs follow the
 // origin the request came in on and the paths this binary really serves.
+// X-Forwarded-Proto and X-Forwarded-Host are honoured ONLY when r.RemoteAddr is
+// in trustedProxies; otherwise they are ignored to prevent host/scheme spoofing.
 func TestOAuthResources_DerivedFromRequestWhenPublicURLUnset(t *testing.T) {
-	o := newOAuthResources("", "")
-	r := httptest.NewRequest(http.MethodPost, "http://localhost:8081/mcp", nil)
-	if got := o.resourceURL(r, profileFull).String(); got != "http://localhost:8081/mcp" {
-		t.Errorf("direct: %q", got)
-	}
-	if got := o.resourceURL(r, profileCore).String(); got != "http://localhost:8081/core" {
-		t.Errorf("direct core: %q", got)
-	}
-	if got := o.challenge(r, profileFull); got != wantChallenge("http://localhost:8081/.well-known/oauth-protected-resource/mcp") {
-		t.Errorf("direct challenge: %q", got)
-	}
+	t.Run("untrusted peer ignores forwarded headers", func(t *testing.T) {
+		o := newOAuthResources("", "")
+		r := httptest.NewRequest(http.MethodPost, "http://localhost:8081/mcp", nil)
+		r.RemoteAddr = "198.51.100.10:12345"
+		if got := o.resourceURL(r, profileFull).String(); got != "http://localhost:8081/mcp" {
+			t.Errorf("direct: %q", got)
+		}
+		if got := o.resourceURL(r, profileCore).String(); got != "http://localhost:8081/core" {
+			t.Errorf("direct core: %q", got)
+		}
+		if got := o.challenge(r, profileFull); got != wantChallenge("http://localhost:8081/.well-known/oauth-protected-resource/mcp") {
+			t.Errorf("direct challenge: %q", got)
+		}
 
-	r.Header.Set("X-Forwarded-Proto", "https")
-	r.Header.Set("X-Forwarded-Host", "mesh.example.com")
-	if got := o.resourceURL(r, profileFull).String(); got != "https://mesh.example.com/mcp" {
-		t.Errorf("forwarded: %q", got)
-	}
-	r.Header.Set("X-Forwarded-Proto", "javascript")
-	if got := o.resourceURL(r, profileFull).String(); !strings.HasPrefix(got, "http://") {
-		t.Errorf("a forwarded scheme other than http/https must be ignored, got %q", got)
-	}
+		r.Header.Set("X-Forwarded-Proto", "https")
+		r.Header.Set("X-Forwarded-Host", "evil.example.com")
+		if got := o.resourceURL(r, profileFull).String(); got != "http://localhost:8081/mcp" {
+			t.Errorf("untrusted peer forwarded headers must be ignored, got %q", got)
+		}
+		if got := o.challenge(r, profileFull); got != wantChallenge("http://localhost:8081/.well-known/oauth-protected-resource/mcp") {
+			t.Errorf("untrusted peer spoofed challenge: %q", got)
+		}
+	})
+
+	t.Run("trusted proxy honours valid forwarded host and scheme", func(t *testing.T) {
+		tp := parseTrustedProxies("127.0.0.1, 198.51.100.0/24")
+		o := newOAuthResourcesWithTrustedProxies("", "", tp)
+		r := httptest.NewRequest(http.MethodPost, "http://localhost:8081/mcp", nil)
+		r.RemoteAddr = "127.0.0.1:4321"
+		r.Header.Set("X-Forwarded-Proto", "https")
+		r.Header.Set("X-Forwarded-Host", "mesh.example.com")
+		if got := o.resourceURL(r, profileFull).String(); got != "https://mesh.example.com/mcp" {
+			t.Errorf("trusted proxy forwarded: %q", got)
+		}
+		r.Header.Set("X-Forwarded-Proto", "javascript")
+		if got := o.resourceURL(r, profileFull).String(); !strings.HasPrefix(got, "http://") {
+			t.Errorf("a forwarded scheme other than http/https must be ignored, got %q", got)
+		}
+
+		// Untrusted peer still ignored even when trustedProxies is configured.
+		r2 := httptest.NewRequest(http.MethodPost, "http://localhost:8081/mcp", nil)
+		r2.RemoteAddr = "203.0.113.55:4321"
+		r2.Header.Set("X-Forwarded-Proto", "https")
+		r2.Header.Set("X-Forwarded-Host", "spoofed.example.com")
+		if got := o.resourceURL(r2, profileFull).String(); got != "http://localhost:8081/mcp" {
+			t.Errorf("untrusted peer with configured trustedProxies must ignore XFH/XFP, got %q", got)
+		}
+
+		// Ambiguous multi-header or comma-separated XFH/XFP must fall back safely.
+		r3 := httptest.NewRequest(http.MethodPost, "http://localhost:8081/mcp", nil)
+		r3.RemoteAddr = "127.0.0.1:4321"
+		r3.Header.Add("X-Forwarded-Host", "spoofed.example.com")
+		r3.Header.Add("X-Forwarded-Host", "mesh.example.com")
+		r3.Header.Set("X-Forwarded-Proto", "https, http")
+		if got := o.resourceURL(r3, profileFull).String(); got != "http://localhost:8081/mcp" {
+			t.Errorf("ambiguous XFH/XFP must fall back safely, got %q", got)
+		}
+	})
 }
 
 // The REST client puts each credential in the header the Mesh API reads it
@@ -643,18 +682,21 @@ func TestSafeKeyPrefix_DoesNotLeakTokenBytes(t *testing.T) {
 // that is not a plain host[:port] must never reach the quoted challenge
 // parameter or the JSON — '"' would let a caller add auth-params of their own.
 func TestOAuthResources_ForwardedHostCannotInjectIntoChallenge(t *testing.T) {
-	o := newOAuthResources("", "")
+	tp := parseTrustedProxies("127.0.0.1")
+	o := newOAuthResourcesWithTrustedProxies("", "", tp)
 	for _, evil := range []string{`a.com",scope="x`, `a.com" injected="1`, "a.com\r\nX-Evil: 1", `a.com/../x`, `<script>`, ``} {
 		r := httptest.NewRequest(http.MethodPost, "http://localhost:8081/mcp", nil)
+		r.RemoteAddr = "127.0.0.1:8080"
 		r.Header.Set("X-Forwarded-Host", evil)
 		ch := o.challenge(r, profileFull)
 		if ch != wantChallenge("http://localhost:8081/.well-known/oauth-protected-resource/mcp") {
 			t.Errorf("X-Forwarded-Host %q leaked into the challenge: %q", evil, ch)
 		}
 	}
-	// Well-formed forwarded hosts are still honoured.
+	// Well-formed forwarded hosts from a trusted proxy are still honoured.
 	for _, ok := range []string{"mesh.example.com", "mesh.example.com:8443", "[2001:db8::1]:443", "10.0.0.5"} {
 		r := httptest.NewRequest(http.MethodPost, "http://localhost:8081/mcp", nil)
+		r.RemoteAddr = "127.0.0.1:8080"
 		r.Header.Set("X-Forwarded-Host", ok)
 		if got := o.resourceURL(r, profileFull).Host; got != ok {
 			t.Errorf("X-Forwarded-Host %q rejected, host = %q", ok, got)

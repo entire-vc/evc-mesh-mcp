@@ -23,7 +23,7 @@
 # and internal/mcp.Version; the server reports them in serverInfo.version and
 # `--version`.
 
-ARG GO_VERSION=1.25
+ARG GO_VERSION=1.26.4
 ARG BUILD_SHA=dev
 ARG VERSION=dev
 

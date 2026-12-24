@@ -618,24 +618,172 @@ func TestResolveDeciderUserID_PreferredUsernameWins(t *testing.T) {
 }
 
 // TestPublishedToolNames_LegacyDecisionAliasIsOptIn: catalogs read tools/list
-// of the published binary, so the legacy name must be absent by default and
-// present only when a deployment opts in.
+// of the published binary, so the legacy alias must be absent by default and
+// present only when a deployment opts in with both MESH_MCP_LEGACY_TOOL_ALIASES
+// and MESH_MCP_LEGACY_DECISION_ALIAS.
 func TestPublishedToolNames_LegacyDecisionAliasIsOptIn(t *testing.T) {
+	const testAlias = "owner_decision"
 	for _, profile := range []string{ProfileCore, ProfileFull} {
 		t.Setenv(envLegacyToolAliases, "")
+		t.Setenv(envLegacyDecisionAlias, "")
 		tools := NewServer(ServerConfig{Profile: profile}).MCPServer().ListTools()
+		baseCount := len(tools)
 		if _, ok := tools[toolRecordOwnerDecision]; !ok {
 			t.Errorf("profile %s: %s not registered", profile, toolRecordOwnerDecision)
 		}
-		if _, ok := tools[toolLegacyDecisionAlias]; ok {
-			t.Errorf("profile %s: legacy alias %s registered without opt-in", profile, toolLegacyDecisionAlias)
+		if _, ok := tools[testAlias]; ok {
+			t.Errorf("profile %s: legacy alias %s registered without opt-in", profile, testAlias)
 		}
 
+		// Enabling the switch without naming an alias registers nothing extra.
 		t.Setenv(envLegacyToolAliases, "1")
+		t.Setenv(envLegacyDecisionAlias, "")
 		tools = NewServer(ServerConfig{Profile: profile}).MCPServer().ListTools()
-		if _, ok := tools[toolLegacyDecisionAlias]; !ok {
-			t.Errorf("profile %s: legacy alias %s missing with %s=1", profile, toolLegacyDecisionAlias, envLegacyToolAliases)
+		if len(tools) != baseCount || tools[toolRecordOwnerDecision].Tool.Name != toolRecordOwnerDecision {
+			t.Errorf("profile %s: unexpected tool count %d (want %d) with empty %s", profile, len(tools), baseCount, envLegacyDecisionAlias)
 		}
+		if _, ok := tools[testAlias]; ok {
+			t.Errorf("profile %s: legacy alias %s registered when %s is empty", profile, testAlias, envLegacyDecisionAlias)
+		}
+
+		// Naming an alias without enabling MESH_MCP_LEGACY_TOOL_ALIASES also registers nothing.
+		t.Setenv(envLegacyToolAliases, "")
+		t.Setenv(envLegacyDecisionAlias, testAlias)
+		tools = NewServer(ServerConfig{Profile: profile}).MCPServer().ListTools()
+		if _, ok := tools[testAlias]; ok {
+			t.Errorf("profile %s: legacy alias %s registered without %s", profile, testAlias, envLegacyToolAliases)
+		}
+
+		// Both set: the configured alias is registered and annotated.
+		t.Setenv(envLegacyToolAliases, "1")
+		t.Setenv(envLegacyDecisionAlias, testAlias)
+		tools = NewServer(ServerConfig{Profile: profile}).MCPServer().ListTools()
+		st, ok := tools[testAlias]
+		if !ok {
+			t.Errorf("profile %s: legacy alias %s missing with %s=1 and %s=%s", profile, testAlias, envLegacyToolAliases, envLegacyDecisionAlias, testAlias)
+		} else if st.Tool.Annotations.DestructiveHint == nil || !*st.Tool.Annotations.DestructiveHint {
+			t.Errorf("profile %s: legacy alias %s missing overwrite annotations: %+v", profile, testAlias, st.Tool.Annotations)
+		}
+		if len(tools) != baseCount+1 {
+			t.Errorf("profile %s: got %d tools with alias, want %d", profile, len(tools), baseCount+1)
+		}
+
+		// Built-in tool names cannot be hijacked by the legacy alias setting.
+		for _, builtin := range []string{toolRecordOwnerDecision, "get_task"} {
+			t.Setenv(envLegacyToolAliases, "1")
+			t.Setenv(envLegacyDecisionAlias, builtin)
+			if got := legacyDecisionAlias(); got != "" {
+				t.Errorf("profile %s: legacyDecisionAlias() = %q for built-in %q, want empty", profile, got, builtin)
+			}
+			tools = NewServer(ServerConfig{Profile: profile}).MCPServer().ListTools()
+			if len(tools) != baseCount {
+				t.Errorf("profile %s: built-in %q changed tool count to %d, want %d", profile, builtin, len(tools), baseCount)
+			}
+			if a := tools["get_task"].Tool.Annotations; a.ReadOnlyHint == nil || !*a.ReadOnlyHint {
+				t.Errorf("profile %s: get_task overwritten by legacy decision alias: %+v", profile, a)
+			}
+		}
+
+		// Invalid MCP tool names (whitespace, slashes, unsafe chars, >64 chars)
+		// must be rejected even when opt-in is on.
+		for _, badAlias := range []string{
+			"owner decision",
+			"owner\ndecision",
+			"owner/decision",
+			"owner<decision>",
+			"owner.decision",
+			"owner:decision",
+			strings.Repeat("a", 65),
+		} {
+			t.Setenv(envLegacyToolAliases, "1")
+			t.Setenv(envLegacyDecisionAlias, badAlias)
+			if got := legacyDecisionAlias(); got != "" {
+				t.Errorf("profile %s: legacyDecisionAlias() = %q for invalid %q, want empty", profile, got, badAlias)
+			}
+			tools = NewServer(ServerConfig{Profile: profile}).MCPServer().ListTools()
+			if _, ok := tools[badAlias]; ok {
+				t.Errorf("profile %s: invalid legacy alias %q was registered", profile, badAlias)
+			}
+			if len(tools) != baseCount {
+				t.Errorf("profile %s: invalid alias %q changed tool count to %d, want %d", profile, badAlias, len(tools), baseCount)
+			}
+		}
+
+		// Exact 64-char boundary is accepted.
+		maxLenAlias := strings.Repeat("a", 64)
+		t.Setenv(envLegacyToolAliases, "1")
+		t.Setenv(envLegacyDecisionAlias, maxLenAlias)
+		if got := legacyDecisionAlias(); got != maxLenAlias {
+			t.Errorf("profile %s: legacyDecisionAlias() for 64-char name = %q, want %q", profile, got, maxLenAlias)
+		}
+		tools = NewServer(ServerConfig{Profile: profile}).MCPServer().ListTools()
+		if _, ok := tools[maxLenAlias]; !ok || len(tools) != baseCount+1 {
+			t.Errorf("profile %s: 64-char alias not registered cleanly (ok=%v, count=%d)", profile, ok, len(tools))
+		}
+
+		// Trailing newline is trimmed so the registered name has no newline.
+		t.Setenv(envLegacyToolAliases, "1")
+		t.Setenv(envLegacyDecisionAlias, testAlias+"\n")
+		if got := legacyDecisionAlias(); got != testAlias {
+			t.Errorf("profile %s: legacyDecisionAlias() with trailing newline = %q, want %q", profile, got, testAlias)
+		}
+		tools = NewServer(ServerConfig{Profile: profile}).MCPServer().ListTools()
+		if _, ok := tools[testAlias+"\n"]; ok {
+			t.Errorf("profile %s: raw newline alias was registered", profile)
+		}
+		if _, ok := tools[testAlias]; !ok {
+			t.Errorf("profile %s: trimmed alias %q missing", profile, testAlias)
+		}
+	}
+}
+
+func TestLegacyDecisionAlias_EndToEndToolsCall(t *testing.T) {
+	const testAlias = "owner_decision"
+	var capturedBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/memories" || r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		if err := json.NewDecoder(r.Body).Decode(&capturedBody); err != nil {
+			http.Error(w, "bad body", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"memory": map[string]any{
+				"id":         uuid.New().String(),
+				"created_at": time.Now().UTC().Format(time.RFC3339),
+			},
+		})
+	}))
+	defer srv.Close()
+
+	t.Setenv(envLegacyToolAliases, "1")
+	t.Setenv(envLegacyDecisionAlias, testAlias)
+
+	s := NewServer(ServerConfig{
+		Profile:    ProfileCore,
+		RESTClient: NewRESTClient(srv.URL, "test-key"),
+		Session: &AgentSession{
+			AgentID:     uuid.New(),
+			WorkspaceID: uuid.New(),
+		},
+	})
+
+	resp := rpc(t, s, fmt.Sprintf(
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":{"text":"Use Postgres","summary":"Postgres decision"}}}`,
+		testAlias,
+	))
+	if resp["error"] != nil {
+		t.Fatalf("tools/call %s RPC error: %v", testAlias, resp["error"])
+	}
+	res, _ := resp["result"].(map[string]any)
+	if res == nil || res["isError"] == true {
+		t.Fatalf("tools/call %s returned error result: %v", testAlias, res)
+	}
+	if capturedBody == nil || capturedBody["content"] != "Use Postgres" {
+		t.Fatalf("tools/call %s did not reach /api/v1/memories with expected body: %v", testAlias, capturedBody)
 	}
 }
 

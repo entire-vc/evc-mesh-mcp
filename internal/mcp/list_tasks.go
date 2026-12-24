@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -18,7 +19,7 @@ const listTasksCategories = "backlog, todo, triage, in_progress, review, done, c
 const listTasksRuntimeKinds = "working, waiting, queued, stopped"
 
 // Keep this list in sync with the tool schema; the schema parity test pins it.
-var listTasksParameters = []string{"assignee", "assignee_id", "assignee_type", "full", "labels", "limit", "list_revision", "order", "page", "priority", "project_id", "runtime_kind", "search", "sort", "status_category", "workspace_id"}
+var listTasksParameters = []string{"assignee", "assignee_id", "assignee_type", "cursor", "full", "labels", "limit", "list_revision", "order", "page", "priority", "project_id", "runtime_kind", "search", "sort", "status_category", "workspace_id"}
 
 func validateListTasksArguments(request mcpsdk.CallToolRequest) error {
 	args := request.GetArguments()
@@ -202,13 +203,14 @@ func (s *Server) compactListTasksPage(ctx context.Context, result map[string]any
 const listTasksCompactCharBudget = 2500
 
 // capListTasksPage trims a compact page to listTasksCompactCharBudget and says
-// how to continue. The REST layer pages by (page, page_size) only, so the cut
-// page must stay addressable: the kept count k is the largest value that fits
+// how to continue. Snapshot pages advance by the number of rows actually shown.
+// Legacy REST pages use (page, page_size), so the cut page must stay
+// addressable: the kept count k is the largest value that fits
 // AND divides the page's start offset, which makes (limit=k, page=start/k+2)
 // begin exactly at the first dropped row. At least one row is always kept so a
 // page makes progress; a single row above the budget (title/labels are bounded
 // by the API) is returned as is rather than hidden.
-func capListTasksPage(page map[string]any, limit, pageNo int) {
+func capListTasksPage(page map[string]any, limit, pageNo int, requestCursor string) {
 	items, ok := page["items"].([]any)
 	if !ok || len(items) < 2 {
 		return
@@ -226,6 +228,36 @@ func capListTasksPage(page map[string]any, limit, pageNo int) {
 		fit++
 	}
 	if fit >= len(items) {
+		return
+	}
+
+	// Snapshot offsets remain valid when a compact response cuts inside an API
+	// page. Keep the original limit/filters; advance only by rows actually shown.
+	current := requestCursor
+	if current == "" {
+		current, _ = page["snapshot_cursor"].(string)
+	}
+	if current == "" && pageNo <= 1 {
+		if next, ok := page["next_cursor"].(string); ok && next != "" {
+			current = strings.Split(next, ":")[0] + ":0"
+		}
+	}
+	if current != "" {
+		parts := strings.Split(current, ":")
+		if len(parts) != 2 {
+			return
+		}
+		offset, err := strconv.Atoi(parts[1])
+		if err != nil || offset < 0 {
+			return
+		}
+		next := parts[0] + ":" + strconv.Itoa(offset+fit)
+		page["items"] = items[:fit]
+		page["truncated_to"] = fit
+		page["next_cursor"] = next
+		page["has_more"] = true
+		page["next"] = map[string]any{"cursor": next}
+		page["truncate_note"] = fmt.Sprintf("compact page capped at %d chars; continue with next_cursor and the same filters and limit", listTasksCompactCharBudget)
 		return
 	}
 	if pageNo < 1 {

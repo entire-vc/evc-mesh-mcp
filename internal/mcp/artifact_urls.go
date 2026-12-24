@@ -17,12 +17,12 @@ const artifactDownloadHowTo = "Downloading an artifact is two GETs. " +
 	"The artifact's download_path is step 1's path. browser_only_url is a human page and answers 401 to an agent key by design."
 
 // browserOnlyNote explains, in the output itself, what the URL beside it is for.
-const browserOnlyNote = "Human-only page (docs.entire.vc, needs a Team Relay browser session). " +
+const browserOnlyNote = "Human-only page (needs a browser session on the configured document host). " +
 	"It answers 401 for an agent key by design. The bytes are served by download_path (two GETs, see the tool description)."
 
 // shapeArtifact makes an artifact's two URLs distinguishable for an agent. The
 // backend hands out download_path (the API, by agent key) and, inside metadata,
-// tr_public_url (a docs.entire.vc page for a human's browser). Side by side and
+// tr_public_url (a browser page on the configured document host for a human's browser). Side by side and
 // both link-shaped, the second one read as a download link and 401ed for every agent
 // that tried it. It moves out of metadata into browser_only_url with a note saying
 // what it is NOT. Only the agent-facing MCP output is reshaped; the REST API and the

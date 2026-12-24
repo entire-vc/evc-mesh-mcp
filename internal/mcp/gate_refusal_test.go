@@ -69,11 +69,42 @@ func TestFinishTask_GateRefusalShowsEvidenceGaps(t *testing.T) {
 	}))
 	defer srv.Close()
 	server := &Server{restClient: NewRESTClient(srv.URL, "test-key"), tracker: NewSessionTracker()}
-	res := callOutcome(server.handleFinishTask, map[string]any{"task_id": taskID, "result_kind": resultKinds[0], "evidence": "proof"})
+	res := callOutcome(server.handleFinishTask, map[string]any{"task_id": taskID, "result_kind": resultKinds[0], "evidence": "proof", "to": "done"})
 	if !res.IsError {
 		t.Fatal("want an error result")
 	}
 	assertRefusalText(t, resultText(t, res), linkID)
+}
+
+func TestFinishTask_PrechangeRefusalsPreserveCodeAndMessage(t *testing.T) {
+	for code, message := range map[string]string{
+		"prechange_v2_required":               "Use your routing tool to generate a valid PRE-CHANGE v2 contract and submit its Prechange-ops-review line",
+		"prechange_ops_proof_invalid":         "PRE-CHANGE artifact checksum does not match",
+		"artifact_headless_route_unavailable": "An enrolled headless runtime is required",
+	} {
+		t.Run(code, func(t *testing.T) {
+			taskID := uuid.NewString()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/api/v1/tasks/"+taskID+"/finish" {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 422, "error_code": code, "message": message,
+				})
+			}))
+			defer srv.Close()
+			server := &Server{restClient: NewRESTClient(srv.URL, "test-key"), tracker: NewSessionTracker()}
+			res := callOutcome(server.handleFinishTask, map[string]any{
+				"task_id": taskID, "result_kind": resultKinds[0], "evidence": "prechange proof", "to": "review",
+			})
+			if got, want := resultText(t, res), "finish_task refused: 422 "+code+": "+message; !res.IsError || got != want {
+				t.Fatalf("want error %q, got IsError=%v %q", want, res.IsError, got)
+			}
+		})
+	}
 }
 
 // Other refusals keep their text: no gate context, nothing appended.

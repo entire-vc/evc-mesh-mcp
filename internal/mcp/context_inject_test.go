@@ -7,7 +7,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	mcpsdk "github.com/mark3labs/mcp-go/mcp"
@@ -53,8 +55,8 @@ func setupContextInjectServer(t *testing.T) (*Server, *httptest.Server, chan map
 	return server, srv, received
 }
 
-// writeFiddlerStateFile writes a side-channel file to a temp dir and sets FIDDLER_STATE_FILE.
-func writeFiddlerStateFile(t *testing.T, taskID, threadID string) string {
+// writeRunnerStateFile writes a side-channel file to a temp dir and sets MESH_RUNNER_STATE_FILE.
+func writeRunnerStateFile(t *testing.T, taskID, threadID string) string {
 	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "current.json")
@@ -63,9 +65,9 @@ func writeFiddlerStateFile(t *testing.T, taskID, threadID string) string {
 		"thread_id": threadID,
 	})
 	if err := os.WriteFile(path, data, 0o644); err != nil {
-		t.Fatalf("writeFiddlerStateFile: %v", err)
+		t.Fatalf("writeRunnerStateFile: %v", err)
 	}
-	t.Setenv("FIDDLER_STATE_FILE", path)
+	t.Setenv(runnerStateFileEnv, path)
 	return path
 }
 
@@ -76,15 +78,15 @@ func agentCtx(agentID uuid.UUID) context.Context {
 	})
 }
 
-// TestRemember_AutoPopulatesFromFiddlerFile verifies that source_task_id and thread_id
-// are injected from the FIDDLER_STATE_FILE when the caller omits them.
-func TestRemember_AutoPopulatesFromFiddlerFile(t *testing.T) {
+// TestRemember_AutoPopulatesFromRunnerStateFile verifies that source_task_id and thread_id
+// are injected from MESH_RUNNER_STATE_FILE when the caller omits them.
+func TestRemember_AutoPopulatesFromRunnerStateFile(t *testing.T) {
 	server, srv, received := setupContextInjectServer(t)
 	defer srv.Close()
 
 	taskID := uuid.New().String()
 	threadID := uuid.New().String()
-	writeFiddlerStateFile(t, taskID, threadID)
+	writeRunnerStateFile(t, taskID, threadID)
 
 	ctx := agentCtx(uuid.New())
 	req := buildRememberRequest(map[string]any{
@@ -105,12 +107,12 @@ func TestRemember_AutoPopulatesFromFiddlerFile(t *testing.T) {
 }
 
 // TestRemember_ExplicitValueWins verifies that an explicitly-provided source_task_id
-// and thread_id override the fiddler file content.
+// and thread_id override the runner state file content.
 func TestRemember_ExplicitValueWins(t *testing.T) {
 	server, srv, received := setupContextInjectServer(t)
 	defer srv.Close()
 
-	writeFiddlerStateFile(t, uuid.New().String(), uuid.New().String())
+	writeRunnerStateFile(t, uuid.New().String(), uuid.New().String())
 
 	explicitTaskID := uuid.New().String()
 	explicitThreadID := uuid.New().String()
@@ -140,7 +142,7 @@ func TestRemember_AttachContextFalse(t *testing.T) {
 	server, srv, received := setupContextInjectServer(t)
 	defer srv.Close()
 
-	writeFiddlerStateFile(t, uuid.New().String(), uuid.New().String())
+	writeRunnerStateFile(t, uuid.New().String(), uuid.New().String())
 
 	ctx := agentCtx(uuid.New())
 	req := buildRememberRequest(map[string]any{
@@ -161,15 +163,15 @@ func TestRemember_AttachContextFalse(t *testing.T) {
 	}
 }
 
-// TestSetProjectKnowledge_AutoPopulatesFromFiddlerFile verifies that source_task_id
+// TestSetProjectKnowledge_AutoPopulatesFromRunnerStateFile verifies that source_task_id
 // and thread_id are injected into set_project_knowledge calls from the side-channel.
-func TestSetProjectKnowledge_AutoPopulatesFromFiddlerFile(t *testing.T) {
+func TestSetProjectKnowledge_AutoPopulatesFromRunnerStateFile(t *testing.T) {
 	server, srv, received := setupContextInjectServer(t)
 	defer srv.Close()
 
 	taskID := uuid.New().String()
 	threadID := uuid.New().String()
-	writeFiddlerStateFile(t, taskID, threadID)
+	writeRunnerStateFile(t, taskID, threadID)
 
 	projectID := uuid.New().String()
 	ctx := agentCtx(uuid.New())
@@ -249,13 +251,13 @@ func TestRemember_ProjectIDAutoPopulate_NotForWorkspaceScope(t *testing.T) {
 	}
 }
 
-// TestRemember_FallbackToSyncMap verifies that when FIDDLER_STATE_FILE is absent,
+// TestRemember_FallbackToSyncMap verifies that when MESH_RUNNER_STATE_FILE is absent,
 // source_task_id is populated from the activeTaskIDs sync.Map (checkout-tracking).
 func TestRemember_FallbackToSyncMap(t *testing.T) {
 	server, srv, received := setupContextInjectServer(t)
 	defer srv.Close()
 
-	t.Setenv("FIDDLER_STATE_FILE", "") // ensure no file
+	t.Setenv(runnerStateFileEnv, "") // ensure no file
 
 	agentID := uuid.New()
 	storedTaskID := uuid.New().String()
@@ -273,5 +275,152 @@ func TestRemember_FallbackToSyncMap(t *testing.T) {
 	body := <-received
 	if got, ok := body["source_task_id"].(string); !ok || got != storedTaskID {
 		t.Errorf("source_task_id fallback: want %q, got %q", storedTaskID, body["source_task_id"])
+	}
+}
+
+func TestRemember_WhitespaceStateFileFallsBackToSyncMap(t *testing.T) {
+	server, srv, received := setupContextInjectServer(t)
+	defer srv.Close()
+
+	writeRunnerStateFile(t, "   ", "\t\n ")
+
+	agentID := uuid.New()
+	storedTaskID := uuid.New().String()
+	server.activeTaskIDs.Store(agentID, storedTaskID)
+
+	ctx := agentCtx(agentID)
+	req := buildRememberRequest(map[string]any{
+		"key":     "test-key",
+		"content": "test content",
+	})
+	if _, err := server.handleRemember(ctx, req); err != nil {
+		t.Fatalf("handleRemember: %v", err)
+	}
+
+	body := <-received
+	if got, ok := body["source_task_id"].(string); !ok || got != storedTaskID {
+		t.Errorf("source_task_id: want fallback %q, got %v", storedTaskID, body["source_task_id"])
+	}
+	if _, present := body["thread_id"]; present {
+		t.Errorf("thread_id must be absent when state file value is whitespace, got %q", body["thread_id"])
+	}
+}
+
+func TestRemember_RejectsNonRegularStateFile(t *testing.T) {
+	dir := t.TempDir()
+	realPath := filepath.Join(dir, "real.json")
+	data, _ := json.Marshal(map[string]string{
+		"task_id":   uuid.New().String(),
+		"thread_id": uuid.New().String(),
+	})
+	if err := os.WriteFile(realPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(dir, "link.json")
+	if err := os.Symlink(realPath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name  string
+		setup func(t *testing.T) string
+	}{
+		{"symlink", func(t *testing.T) string { return linkPath }},
+		{"directory", func(t *testing.T) string { return dir }},
+		{"fifo", func(t *testing.T) string { return makeTestFIFO(t, dir) }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := tc.setup(t)
+			server, srv, received := setupContextInjectServer(t)
+			defer srv.Close()
+
+			t.Setenv(runnerStateFileEnv, path)
+			ctx := agentCtx(uuid.New())
+			req := buildRememberRequest(map[string]any{
+				"key":     "test-key",
+				"content": "test content",
+			})
+			if _, err := server.handleRemember(ctx, req); err != nil {
+				t.Fatalf("handleRemember: %v", err)
+			}
+
+			body := <-received
+			if _, present := body["source_task_id"]; present {
+				t.Errorf("%s state file must not inject source_task_id, got %v", tc.name, body["source_task_id"])
+			}
+			if _, present := body["thread_id"]; present {
+				t.Errorf("%s state file must not inject thread_id, got %v", tc.name, body["thread_id"])
+			}
+		})
+	}
+}
+
+func TestOpenRegularNoFollow(t *testing.T) {
+	dir := t.TempDir()
+	regularPath := filepath.Join(dir, "regular.json")
+	if err := os.WriteFile(regularPath, []byte(`{"task_id":"ok"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := openRegularNoFollow(regularPath, maxRunnerStateBytes)
+	if err != nil {
+		t.Fatalf("valid regular file rejected: %v", err)
+	}
+	_ = f.Close()
+
+	t.Run("static_fifo_nonblocking", func(t *testing.T) {
+		fifoPath := makeTestFIFO(t, dir)
+		done := make(chan error, 1)
+		go func() {
+			opened, openErr := openRegularNoFollow(fifoPath, maxRunnerStateBytes)
+			if opened != nil {
+				_ = opened.Close()
+			}
+			done <- openErr
+		}()
+		select {
+		case openErr := <-done:
+			if openErr == nil {
+				t.Fatal("openRegularNoFollow(fifo) succeeded, want error")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("openRegularNoFollow(fifo) blocked on static FIFO")
+		}
+	})
+}
+
+func TestRemember_RejectsOversizedStateFile(t *testing.T) {
+	server, srv, received := setupContextInjectServer(t)
+	defer srv.Close()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "oversized.json")
+	padding := strings.Repeat("x", int(maxRunnerStateBytes)+1024)
+	payload, _ := json.Marshal(map[string]string{
+		"task_id":   uuid.New().String(),
+		"thread_id": uuid.New().String(),
+		"pad":       padding,
+	})
+	if err := os.WriteFile(path, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(runnerStateFileEnv, path)
+
+	ctx := agentCtx(uuid.New())
+	req := buildRememberRequest(map[string]any{
+		"key":     "test-key",
+		"content": "test content",
+	})
+	if _, err := server.handleRemember(ctx, req); err != nil {
+		t.Fatalf("handleRemember: %v", err)
+	}
+
+	body := <-received
+	if _, present := body["source_task_id"]; present {
+		t.Errorf("oversized state file must not inject source_task_id, got %v", body["source_task_id"])
+	}
+	if _, present := body["thread_id"]; present {
+		t.Errorf("oversized state file must not inject thread_id, got %v", body["thread_id"])
 	}
 }

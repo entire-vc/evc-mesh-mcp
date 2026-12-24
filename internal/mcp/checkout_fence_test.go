@@ -147,7 +147,7 @@ func (e *fenceEnv) writeAll(t *testing.T) map[string]fenceSeen {
 	out["upload_artifact"] = e.mesh.last(t)
 	_, _ = e.server.handleMoveTask(e.ctx, call(map[string]any{"task_id": e.taskID, "status_slug": "review"}))
 	out["move_task"] = e.mesh.last(t)
-	_, _ = e.server.handleFinishTask(e.ctx, call(map[string]any{"task_id": e.taskID, "result_kind": "change", "evidence": "ok"}))
+	_, _ = e.server.handleFinishTask(e.ctx, call(map[string]any{"task_id": e.taskID, "result_kind": "change", "evidence": "ok", "to": "done"}))
 	out["finish_task"] = e.mesh.last(t)
 	for tool, seen := range out {
 		want := map[string]string{"add_comment": "/comments", "upload_artifact": "/artifacts", "move_task": "/move", "finish_task": "/finish"}[tool]
@@ -257,7 +257,7 @@ func TestFence_FileScope(t *testing.T) {
 func TestFence_FinishUsesFreshRevisionAfterGetTask(t *testing.T) {
 	e := newFenceEnv(t)
 	e.publishToken(t, uuid.New().String(), 3)
-	fin := call(map[string]any{"task_id": e.taskID, "result_kind": "change", "evidence": "ok"})
+	fin := call(map[string]any{"task_id": e.taskID, "result_kind": "change", "evidence": "ok", "to": "done"})
 
 	_, _ = e.server.handleFinishTask(e.ctx, fin)
 	if got := e.mesh.last(t).header.Get(fenceRevisionHeader); got != "3" {
@@ -269,7 +269,7 @@ func TestFence_FinishUsesFreshRevisionAfterGetTask(t *testing.T) {
 	if res, err := e.server.handleGetTask(e.ctx, call(map[string]any{"task_id": e.taskID})); err != nil || res.IsError {
 		t.Fatalf("get_task: %v %v", res, err)
 	}
-	_, _ = e.server.handleFinishTask(e.ctx, call(map[string]any{"task_id": e.taskID, "result_kind": "change", "evidence": "ok 2"}))
+	_, _ = e.server.handleFinishTask(e.ctx, call(map[string]any{"task_id": e.taskID, "result_kind": "change", "evidence": "ok 2", "to": "done"}))
 	if got := e.mesh.last(t).header.Get(fenceRevisionHeader); got != "5" {
 		t.Fatalf("after get_task: revision %q, want the fresh 5", got)
 	}
@@ -311,7 +311,7 @@ func TestFence_RevisionChanged_JournalledAndAgentTold(t *testing.T) {
 	e.mesh.refuse = fenceRevisionChanged
 	e.mesh.refCtx = map[string]any{"input_revision": 9}
 
-	res, err := e.server.handleFinishTask(e.ctx, call(map[string]any{"task_id": e.taskID, "result_kind": "change", "evidence": "ok"}))
+	res, err := e.server.handleFinishTask(e.ctx, call(map[string]any{"task_id": e.taskID, "result_kind": "change", "evidence": "ok", "to": "done"}))
 	if err != nil || res == nil || !res.IsError {
 		t.Fatalf("want a tool error, got %v %v", res, err)
 	}
@@ -425,7 +425,7 @@ func TestFence_FreshRevisionSurvivesManyOtherReads(t *testing.T) {
 	for i := 0; i < 5000; i++ {
 		defaultInputRevisions.observe(map[string]any{"id": uuid.New().String(), "input_revision": float64(1)})
 	}
-	_, _ = e.server.handleFinishTask(e.ctx, call(map[string]any{"task_id": e.taskID, "result_kind": "change", "evidence": "ok"}))
+	_, _ = e.server.handleFinishTask(e.ctx, call(map[string]any{"task_id": e.taskID, "result_kind": "change", "evidence": "ok", "to": "done"}))
 	if got := e.mesh.last(t).header.Get(fenceRevisionHeader); got != "5" {
 		t.Fatalf("revision %q after many other reads, want the fresh 5", got)
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -26,6 +27,8 @@ type docStore struct {
 	mu      sync.Mutex
 	body    string
 	title   string
+	slug    string
+	parent  any
 	version int
 	docID   string
 	server  *httptest.Server
@@ -44,7 +47,7 @@ type docStore struct {
 
 func newDocStore(t *testing.T, body string) *docStore {
 	t.Helper()
-	st := &docStore{body: body, title: "Doc", version: 1, docID: uuid.New().String()}
+	st := &docStore{body: body, title: "Doc", slug: "doc", version: 1, docID: uuid.New().String()}
 
 	st.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -56,6 +59,7 @@ func newDocStore(t *testing.T, body string) *docStore {
 			defer st.mu.Unlock()
 			st.title, _ = req["title"].(string)
 			st.body, _ = req["body"].(string)
+			st.parent = req["parent_id"]
 			st.version = 1
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(st.snapshot())
@@ -117,7 +121,7 @@ func (st *docStore) snapshot() map[string]any {
 	return map[string]any{
 		"id": st.docID, "title": st.title, "version": st.version,
 		"body": st.body, "storage_key": "s3://bucket/" + st.docID,
-		"slug": "doc", "parent_id": nil,
+		"slug": st.slug, "parent_id": st.parent,
 	}
 }
 
@@ -173,6 +177,183 @@ func TestCreateDoc_CreatesAndReturnsVersion(t *testing.T) {
 	if !strings.Contains(body, "Тело документа") {
 		t.Errorf("document was not stored: %q", body)
 	}
+}
+
+func TestCreateDoc_FolderCanonWarning(t *testing.T) {
+	t.Setenv("MESH_MCP_EXTRA_DOC_ROOT_SLUGS", "")
+	allowed := []string{
+		"specs", "decisions", "plans", "research", "reports", "guides",
+		"e2e", "registry", "archive", "state", "product-state",
+	}
+	const rootWarning = "noncanonical_root_document"
+	const probeWarning = "probe_document"
+	type warningCase struct {
+		name, title, slug, savedSlug, code string
+		nested                             bool
+	}
+	tests := []warningCase{
+		{name: "derived noncanonical root", title: "Sprint notes", savedSlug: "sprint-notes", code: rootWarning},
+		{name: "saved slug wins over request", slug: "state", savedSlug: "state-2", code: rootWarning},
+		{name: "fallback to requested root slug", slug: "sprint-notes", code: rootWarning},
+		{name: "fallback to canonical slug ignores case", slug: "STATE"},
+		{name: "nested document", savedSlug: "sprint-notes", nested: true},
+		{name: "zz prefix", savedSlug: "ZZ_temp", code: probeWarning},
+		{name: "delete me in canonical root title", title: "Please DELETE   ME", savedSlug: "state", code: probeWarning},
+		{name: "ac probe in title", title: "AC21-probe results", savedSlug: "reports", code: probeWarning},
+		{name: "f probe below folder", savedSlug: "f3_probe-results", nested: true, code: probeWarning},
+		{name: "selftest below folder", title: "Run SelfTest today", savedSlug: "summary", nested: true, code: probeWarning},
+		{name: "selftest substring below folder", title: "SelfTesting guide", savedSlug: "summary", nested: true},
+		{name: "probe in fallback slug", slug: "zz-probe", code: probeWarning},
+	}
+	allowedJSON := make([]any, 0, len(allowed))
+	for _, slug := range allowed {
+		tests = append(tests, warningCase{name: "canonical " + slug, savedSlug: slug})
+		allowedJSON = append(allowedJSON, slug)
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st := newDocStore(t, "")
+			st.mu.Lock()
+			st.slug = tt.savedSlug
+			st.mu.Unlock()
+			srv := st.newServer()
+			title := tt.title
+			if title == "" {
+				title = "Document"
+			}
+			const body = "# Saved document"
+			args := map[string]any{"project_id": uuid.NewString(), "title": title, "body": body}
+			if tt.slug != "" {
+				args["slug"] = tt.slug
+			}
+			if tt.nested {
+				args["parent_id"] = uuid.NewString()
+			}
+			out := callDocsTool(t, srv.handleCreateDoc, args)
+			if out["id"] != st.docID || out["version"] != float64(1) || out["slug"] != tt.savedSlug {
+				t.Fatalf("unexpected create metadata: %v", out)
+			}
+			if _, present := out["body"]; present {
+				t.Errorf("create echoed the body: %v", out)
+			}
+
+			saved, err := srv.restClient.GetDocument(context.Background(), st.docID)
+			if err != nil {
+				t.Fatalf("read document after create: %v", err)
+			}
+			if saved["body"] != body || saved["title"] != title || saved["parent_id"] != args["parent_id"] {
+				t.Fatalf("create did not persist the requested document: %v", saved)
+			}
+
+			value, present := out["warning"]
+			if tt.code == "" {
+				if present {
+					t.Errorf("unexpected warning: %v", value)
+				}
+				return
+			}
+			warning, ok := value.(map[string]any)
+			if !ok || warning["code"] != tt.code {
+				t.Fatalf("warning = %v, want object with code %q", value, tt.code)
+			}
+			if !reflect.DeepEqual(warning["allowed_root_slugs"], allowedJSON) {
+				t.Errorf("allowed_root_slugs = %v, want %v", warning["allowed_root_slugs"], allowed)
+			}
+			if asString(warning, "message") == "" {
+				t.Errorf("empty warning message: %v", warning)
+			}
+			nextStep := asString(warning, "next_step")
+			if !strings.Contains(nextStep, "upload_artifact") {
+				t.Errorf("warning should direct temporary material to upload_artifact: %q", nextStep)
+			}
+			if tt.code == rootWarning && (!strings.Contains(nextStep, "update_doc") ||
+				!strings.Contains(nextStep, "parent_id") || !strings.Contains(nextStep, "base_version")) {
+				t.Errorf("warning should explain how to move the document: %q", nextStep)
+			}
+		})
+	}
+}
+
+func TestCreateDoc_ExtraDocRootSlugsEnv(t *testing.T) {
+	t.Run("noncanonical root slug warns by default", func(t *testing.T) {
+		t.Setenv("MESH_MCP_EXTRA_DOC_ROOT_SLUGS", "")
+		st := newDocStore(t, "")
+		st.mu.Lock()
+		st.slug = "custom-share"
+		st.mu.Unlock()
+		out := callDocsTool(t, st.newServer().handleCreateDoc, map[string]any{
+			"project_id": uuid.NewString(),
+			"title":      "Custom share",
+			"body":       "# Body",
+		})
+		w, ok := out["warning"].(map[string]any)
+		if !ok || w["code"] != "noncanonical_root_document" {
+			t.Fatalf("expected noncanonical_root_document warning, got %v", out["warning"])
+		}
+	})
+
+	t.Run("configured extra root slugs are allowed without warning and invalid ones ignored", func(t *testing.T) {
+		t.Setenv("MESH_MCP_EXTRA_DOC_ROOT_SLUGS", "custom-share, Team-Notes , invalid/path , has space , state, ")
+		st := newDocStore(t, "")
+		st.mu.Lock()
+		st.slug = "custom-share"
+		st.mu.Unlock()
+		out := callDocsTool(t, st.newServer().handleCreateDoc, map[string]any{
+			"project_id": uuid.NewString(),
+			"title":      "Custom share",
+			"body":       "# Body",
+		})
+		if _, present := out["warning"]; present {
+			t.Fatalf("expected no warning for configured extra slug, got %v", out["warning"])
+		}
+
+		// Invalid extra slugs (containing '/' or whitespace) must not be accepted.
+		for _, badSlug := range []string{"invalid/path", "has space"} {
+			stBad := newDocStore(t, "")
+			stBad.mu.Lock()
+			stBad.slug = badSlug
+			stBad.mu.Unlock()
+			outBad := callDocsTool(t, stBad.newServer().handleCreateDoc, map[string]any{
+				"project_id": uuid.NewString(),
+				"title":      "Bad slug",
+				"body":       "# Body",
+			})
+			wBad, ok := outBad["warning"].(map[string]any)
+			if !ok || wBad["code"] != "noncanonical_root_document" {
+				t.Fatalf("invalid extra slug %q should warn, got %v", badSlug, outBad["warning"])
+			}
+		}
+
+		// Other noncanonical slugs still warn and advertise only valid extra slugs.
+		st2 := newDocStore(t, "")
+		st2.mu.Lock()
+		st2.slug = "random-root"
+		st2.mu.Unlock()
+		out2 := callDocsTool(t, st2.newServer().handleCreateDoc, map[string]any{
+			"project_id": uuid.NewString(),
+			"title":      "Random root",
+			"body":       "# Body",
+		})
+		w, ok := out2["warning"].(map[string]any)
+		if !ok || w["code"] != "noncanonical_root_document" {
+			t.Fatalf("expected warning for unconfigured root slug, got %v", out2["warning"])
+		}
+		gotSlugs, _ := w["allowed_root_slugs"].([]any)
+		var asStrings []string
+		for _, s := range gotSlugs {
+			if str, ok := s.(string); ok {
+				asStrings = append(asStrings, str)
+			}
+		}
+		joined := strings.Join(asStrings, ",")
+		if !strings.Contains(joined, "custom-share") || !strings.Contains(joined, "team-notes") {
+			t.Errorf("allowed_root_slugs = %v, want configured extra slugs included", asStrings)
+		}
+		if strings.Contains(joined, "invalid/path") || strings.Contains(joined, "has space") {
+			t.Errorf("allowed_root_slugs = %v, must not include invalid entries", asStrings)
+		}
+	})
 }
 
 // AC2: a write with the right base_version lands and moves the version on.

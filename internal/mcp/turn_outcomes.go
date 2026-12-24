@@ -24,7 +24,7 @@ import (
 
 // waitKinds are the values of wait_for.on. A wait on a person is
 // ask_human, a wait on another agent is ask_agent.
-var waitKinds = map[string]bool{"card": true, "mr": true, "pipeline": true, "time": true, "merge": true, "registered": true, "manual": true}
+var waitKinds = map[string]bool{"card": true, "result": true, "mr": true, "pipeline": true, "time": true, "merge": true, "registered": true, "manual": true}
 
 // resultKinds are the values of finish_task.result_kind (tasks.result_kind).
 var resultKinds = []string{"change", "defect", "research", "content", "ops"}
@@ -37,10 +37,14 @@ func (s *Server) registerTurnOutcomeTools() {
 	with := func(opts ...mcpsdk.ToolOption) []mcpsdk.ToolOption { return append(opts, sessionParams...) }
 
 	s.addTool(mcpsdk.NewTool("wait_for", with(
-		mcpsdk.WithDescription("End your turn waiting on an event: another card (on=card), a merge request (on=mr), a CI pipeline or GitHub Actions run (on=pipeline), the runner's merge gate on a reviewed head (on=merge), a runner registration (on=registered), the published moment of an external event (on=time, with event_ref, source and why) or, only on a card a lead labelled wake:manual, a passive wait with no observer and no timer that a new comment or the lead's action ends (on=manual, with note saying why). A GitHub PR merge is on=mr provider=github until=merged (project_path owner/repo, mr_iid the PR number, after_sha the head, after_status opened); on=merge is GitLab only. The server checks the target, records the wait (replacing your previous one on this card), writes the comment and releases your checkout; you are woken when the event happens. A refusal writes nothing. Waiting on another agent's answer is ask_agent; on a person, ask_human."),
+		mcpsdk.WithDescription("End your turn waiting on an event: another card (on=card), a named result (on=result), a merge request (on=mr), a CI pipeline or GitHub Actions run (on=pipeline), the runner's merge gate on a reviewed head (on=merge), a runner registration (on=registered), the published moment of an external event (on=time, with event_ref, source and why) or, only on a card a lead labelled wake:manual, a passive wait with no observer and no timer that a new comment or the lead's action ends (on=manual, with note saying why). on=result requires target_task_id and all four result_* fields: an exact binding to a same-workspace source and its current assignee as publisher. It creates no blocks edge and does not wait for source closure. Publish via upload_artifact with artifact_type=data and metadata.mesh_named_result v1; approved and rejected are distinct outcomes, neither grants merge permission. Requires a compatible installed API and consumer; an old API refusal is returned unchanged, with no fallback. A GitHub PR merge is on=mr provider=github until=merged (project_path owner/repo, mr_iid the PR number, after_sha the head, after_status opened); on=merge is GitLab only. The server checks the target, records the wait (replacing your previous one on this card), writes the comment and releases your checkout; you are woken when the event happens. A refusal writes nothing. Waiting on another agent's answer is ask_agent; on a person, ask_human."),
 		mcpsdk.WithString("task_id", mcpsdk.Required(), mcpsdk.Description("The card you are working on (UUID or 6-12 hex short id).")),
-		mcpsdk.WithString("on", mcpsdk.Required(), mcpsdk.Description("What you wait on: card, mr, pipeline, time, merge, registered or manual. Only the fields of that kind are read; after_* and registration* on a kind that does not take them are refused.")),
-		mcpsdk.WithString("target_task_id", mcpsdk.Description("on=card: the card you wait on. Creates or reuses a blocks dependency on it; the receipt's wait names that edge (dependency_id, dependency_generation) and dependency_owned=true only when this wait created it or took it over from your own earlier wait on this card. An edge someone else made stays theirs (dependency_owned=false), and an operator's later edit of your edge (condition change, confirmed binding) takes it from your wait; the owner-checked delete (expected_generation + expected_owner_wait_id) refuses both with 409. on=manual: optional, must be this card itself.")),
+		mcpsdk.WithString("on", mcpsdk.Required(), mcpsdk.Enum("card", "result", "mr", "pipeline", "time", "merge", "registered", "manual"), mcpsdk.Description("What you wait on: card, result, mr, pipeline, time, merge, registered or manual. All five target/result binding fields are required for result; card/CI/time/registration fields on result and result_* fields on other kinds are refused, including explicit empty/null values. after_* and registration* on a kind that does not take them are refused by the API.")),
+		mcpsdk.WithString("target_task_id", mcpsdk.Description("on=result: required source task UUID in the same workspace, different from task_id; no dependency edge or source closure required. on=card: the card you wait on. Creates or reuses a blocks dependency on it; the receipt's wait names that edge (dependency_id, dependency_generation) and dependency_owned=true only when this wait created it or took it over from your own earlier wait on this card. An edge someone else made stays theirs (dependency_owned=false), and an operator's later edit of your edge (condition change, confirmed binding) takes it from your wait; the owner-checked delete (expected_generation + expected_owner_wait_id) refuses both with 409. on=manual: optional, must be this card itself.")),
+		mcpsdk.WithString("result_name", mcpsdk.MinLength(1), mcpsdk.MaxLength(500), mcpsdk.Description("on=result, required: exact artifact name, 1–500 characters, not blank. Preserved without trimming; must match upload_artifact name.")),
+		mcpsdk.WithString("result_head_sha", mcpsdk.Pattern("^([0-9a-f]{40}|[0-9a-f]{64})$"), mcpsdk.Description("on=result, required: exact full lowercase 40- or 64-hex HEAD; never shortened or normalised.")),
+		mcpsdk.WithString("result_preview_ref", mcpsdk.MinLength(1), mcpsdk.MaxLength(2048), mcpsdk.Description("on=result, required: exact https URL with a hostname or artifact:UUID, max 2048 characters; never normalised.")),
+		mcpsdk.WithString("result_publisher_id", mcpsdk.Description("on=result, required: source owner UUID, equal to its current agent/user assignee_id at registration. The API binds this identity; later reassignment does not change it. Publication uses authenticated UploadedBy, not metadata.")),
 		mcpsdk.WithString("target_condition", mcpsdk.Description("on=card: what the card must reach: task_done (default), shipped, deployed, accepted or artifact_published (a named result of that card: give criterion; its owner records the evidence). A card closed without that evidence still releases the wait, marked released_by=closure_without_evidence.")),
 		mcpsdk.WithString("criterion", mcpsdk.Description("on=card with target_condition=artifact_published: the result you wait for, as its producer will name it in the evidence (max 500 chars).")),
 		mcpsdk.WithString("vcs_link_id", mcpsdk.Description("on=mr: id of a VCS link of this card. Alternative to provider + project_path + mr_iid.")),
@@ -94,12 +98,12 @@ func (s *Server) registerTurnOutcomeTools() {
 	), s.tracked("answer_decision", s.handleAnswerDecision))
 
 	s.addTool(mcpsdk.NewTool("finish_task", with(
-		mcpsdk.WithDescription("Close the card with its result: sets result_kind, moves the card to done (or review, when someone must accept a live result), writes the evidence as the closing comment, cancels your active wait and releases your checkout. Both result_kind and evidence are required; the existing move gates (closing comment length, linked MRs merged, open subtasks) still apply and their refusals are returned as is."),
+		mcpsdk.WithDescription("Close the card with its result: sets result_kind, moves the card to done (or review, when someone must accept a live result), writes the evidence as the closing comment, cancels your active wait and releases your checkout. result_kind, evidence and to (done or review) are required; the existing move gates (closing comment length, linked MRs merged, open subtasks) still apply and their refusals are returned as is."),
 		mcpsdk.WithString("task_id", mcpsdk.Required(), mcpsdk.Description("The card to close (UUID or 6-12 hex short id).")),
 		mcpsdk.WithString("result_kind", mcpsdk.Required(), mcpsdk.Description("What the card delivered: change, defect, research, content or ops.")),
 		mcpsdk.WithString("evidence", mcpsdk.Required(), mcpsdk.Description("Proof of each acceptance criterion — commands and their quoted output, max 4096 chars.")),
 		mcpsdk.WithArray("evidence_links", mcpsdk.Description("Optional URLs backing the evidence (MR, pipeline, artifact)."), mcpsdk.WithStringItems()),
-		mcpsdk.WithString("to", mcpsdk.Description("Target status: done or review. review means the result is live and awaits someone's acceptance.")),
+		mcpsdk.WithString("to", mcpsdk.Required(), mcpsdk.Enum("done", "review"), mcpsdk.Description("Target status (required): done or review. review means the result is live and awaits someone's acceptance.")),
 	)...), s.tracked("finish_task", s.handleFinishTask))
 
 	s.addTool(mcpsdk.NewTool("hand_off", with(
@@ -215,13 +219,33 @@ func (s *Server) runTaskCommand(ctx context.Context, tool, taskID, suffix string
 }
 
 func (s *Server) handleWaitFor(ctx context.Context, request mcpsdk.CallToolRequest) (*mcpsdk.CallToolResult, error) {
+	if on, _ := request.GetArguments()["on"].(string); strings.TrimSpace(on) == "shared_result" {
+		return s.handleSharedResultWait(ctx, request)
+	}
+	for key := range request.GetArguments() {
+		if key == "shared_result_binding" || key == "disclosure_id" {
+			return sharedRefusal()
+		}
+	}
 	req, refusal := requiredStrings(request, "task_id", "on")
 	if refusal != "" {
 		return errResult("%s", refusal)
 	}
 	taskID, on := req[0], req[1]
 	if !waitKinds[on] {
-		return errResult("on must be card, mr, pipeline, time, merge, registered or manual (got %q); a question to an agent is ask_agent, to a person ask_human", on)
+		return errResult("on must be card, result, mr, pipeline, time, merge, registered or manual (got %q); a question to an agent is ask_agent, to a person ask_human", on)
+	}
+	if on == "result" {
+		body, refusal := resultWaitBody(request, taskID)
+		if refusal != "" {
+			return errResult("wait_for refused locally: %s", refusal)
+		}
+		return s.runTaskCommand(ctx, "wait_for", taskID, "/wait", sessionFields(request, body))
+	}
+	for key := range request.GetArguments() {
+		if strings.HasPrefix(key, "result_") {
+			return errResult("wait_for refused locally: %s is only allowed on=result", key)
+		}
 	}
 	body := map[string]any{"on": on}
 	for _, k := range []string{"target_task_id", "target_condition", "criterion", "vcs_link_id", "provider", "project_path", "until", "note", "event_ref", "source", "why",
@@ -371,15 +395,16 @@ func (s *Server) handleFinishTask(ctx context.Context, request mcpsdk.CallToolRe
 	if evidence == "" {
 		return errResult("missing_evidence: evidence is required — the command and quoted output proving each acceptance criterion")
 	}
-	body := map[string]any{"result_kind": resultKind, "evidence": evidence}
+	to := strings.TrimSpace(mcpsdk.ParseString(request, "to", ""))
+	if to == "" {
+		return errResult("to is required: to must be done or review")
+	}
+	if to != "done" && to != "review" {
+		return errResult("to must be done or review (got %q)", to)
+	}
+	body := map[string]any{"result_kind": resultKind, "evidence": evidence, "to": to}
 	if links := parseStringSlice(request, "evidence_links"); len(links) > 0 {
 		body["evidence_links"] = links
-	}
-	if to := strings.TrimSpace(mcpsdk.ParseString(request, "to", "")); to != "" {
-		if to != "done" && to != "review" {
-			return errResult("to must be done or review (got %q)", to)
-		}
-		body["to"] = to
 	}
 	return s.runTaskCommand(ctx, "finish_task", taskID, "/finish", sessionFields(request, body))
 }

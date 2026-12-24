@@ -46,12 +46,20 @@ type oauthResources struct {
 	// right whenever the MCP server is served under the Mesh instance's own
 	// origin, as it is on every stock deployment.
 	issuer string
+	// trusted is the configured set of reverse-proxy IPs/CIDRs from
+	// MESH_MCP_TRUSTED_PROXIES; nil/empty trusts no forwarding headers.
+	trusted *trustedProxies
 }
 
 func newOAuthResources(publicURL, issuer string) *oauthResources {
+	return newOAuthResourcesWithTrustedProxies(publicURL, issuer, nil)
+}
+
+func newOAuthResourcesWithTrustedProxies(publicURL, issuer string, trusted *trustedProxies) *oauthResources {
 	return &oauthResources{
 		publicURL: strings.TrimRight(strings.TrimSpace(publicURL), "/"),
 		issuer:    strings.TrimRight(strings.TrimSpace(issuer), "/"),
+		trusted:   trusted,
 	}
 }
 
@@ -75,7 +83,7 @@ func (o *oauthResources) resourceURL(r *http.Request, p mcpProfile) *url.URL {
 	if p == profileCore {
 		path = coreBasePath
 	}
-	return &url.URL{Scheme: requestScheme(r), Host: requestHost(r), Path: path}
+	return &url.URL{Scheme: requestScheme(r, o.trusted), Host: requestHost(r, o.trusted), Path: path}
 }
 
 // metadataURL is where the profile's protected-resource metadata is served.
@@ -165,13 +173,28 @@ func writeJSONError(w http.ResponseWriter, status int, code string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": code})
 }
 
+// isTrustedProxyRequest reports whether the direct peer IP in r.RemoteAddr
+// matches the configured MESH_MCP_TRUSTED_PROXIES set.
+func isTrustedProxyRequest(r *http.Request, trusted *trustedProxies) bool {
+	if r == nil || trusted == nil {
+		return false
+	}
+	peerAddr, _ := parseRemoteAddrIP(r.RemoteAddr)
+	return trusted.contains(peerAddr)
+}
+
 // requestScheme and requestHost describe the origin a client used to reach
-// this server, honouring a fronting proxy's forwarding headers. They only
-// matter when MESH_MCP_PUBLIC_URL is unset, i.e. no proxy is configured to
-// speak for the server.
-func requestScheme(r *http.Request) string {
-	if v := firstHeaderValue(r, "X-Forwarded-Proto"); v == "http" || v == "https" {
-		return v
+// this server, honouring a fronting proxy's forwarding headers ONLY when the
+// direct peer IP in r.RemoteAddr is in trusted. They only matter when
+// MESH_MCP_PUBLIC_URL is unset, i.e. no explicit public URL speaks for the server.
+func requestScheme(r *http.Request, trusted *trustedProxies) string {
+	if r == nil {
+		return "http"
+	}
+	if isTrustedProxyRequest(r, trusted) {
+		if v := strings.ToLower(firstHeaderValue(r, "X-Forwarded-Proto")); v == "http" || v == "https" {
+			return v
+		}
 	}
 	if r.TLS != nil {
 		return "https"
@@ -185,9 +208,14 @@ func requestScheme(r *http.Request) string {
 // JSON document, and a client-supplied '"' would end the quote early.
 var hostPattern = regexp.MustCompile(`^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?$`)
 
-func requestHost(r *http.Request) string {
-	if v := firstHeaderValue(r, "X-Forwarded-Host"); hostPattern.MatchString(v) {
-		return v
+func requestHost(r *http.Request, trusted *trustedProxies) string {
+	if r == nil {
+		return "localhost"
+	}
+	if isTrustedProxyRequest(r, trusted) {
+		if v := firstHeaderValue(r, "X-Forwarded-Host"); hostPattern.MatchString(v) {
+			return v
+		}
 	}
 	if hostPattern.MatchString(r.Host) {
 		return r.Host
@@ -208,9 +236,13 @@ func (o *oauthResources) warnIfMisconfigured() {
 }
 
 func firstHeaderValue(r *http.Request, name string) string {
-	v := r.Header.Get(name)
-	if i := strings.Index(v, ","); i >= 0 {
-		v = v[:i]
+	vals := r.Header.Values(name)
+	if len(vals) != 1 {
+		return ""
 	}
-	return strings.TrimSpace(v)
+	v := strings.TrimSpace(vals[0])
+	if strings.Contains(v, ",") {
+		return ""
+	}
+	return v
 }

@@ -296,10 +296,12 @@ func TestFinishTask_RefusesWithoutResultKindOrEvidenceBeforeAnyRequest(t *testin
 		args map[string]any
 		want string
 	}{
-		{"no result_kind", map[string]any{"task_id": task, "evidence": "ok"}, "missing_result_kind"},
-		{"unknown result_kind", map[string]any{"task_id": task, "result_kind": "feature", "evidence": "ok"}, "missing_result_kind"},
-		{"no evidence", map[string]any{"task_id": task, "result_kind": "change"}, "missing_evidence"},
-		{"blank evidence", map[string]any{"task_id": task, "result_kind": "change", "evidence": "   "}, "missing_evidence"},
+		{"no result_kind", map[string]any{"task_id": task, "evidence": "ok", "to": "done"}, "missing_result_kind"},
+		{"unknown result_kind", map[string]any{"task_id": task, "result_kind": "feature", "evidence": "ok", "to": "done"}, "missing_result_kind"},
+		{"no evidence", map[string]any{"task_id": task, "result_kind": "change", "to": "done"}, "missing_evidence"},
+		{"blank evidence", map[string]any{"task_id": task, "result_kind": "change", "evidence": "   ", "to": "done"}, "missing_evidence"},
+		{"no to", map[string]any{"task_id": task, "result_kind": "change", "evidence": "ok"}, "to is required"},
+		{"blank to", map[string]any{"task_id": task, "result_kind": "change", "evidence": "ok", "to": "   "}, "to is required"},
 		{"bad target status", map[string]any{"task_id": task, "result_kind": "change", "evidence": "ok", "to": "closed"}, "to must be done or review"},
 	}
 	for _, tc := range cases {
@@ -310,6 +312,30 @@ func TestFinishTask_RefusesWithoutResultKindOrEvidenceBeforeAnyRequest(t *testin
 	}
 	if len(*calls) != 0 {
 		t.Errorf("an invalid finish_task must not reach the API: %v", *calls)
+	}
+}
+
+func TestFinishTask_SchemaMarksToRequiredWithAllowedValues(t *testing.T) {
+	tool := coreTool(t, "finish_task")
+	if !isRequired(tool, "to") {
+		t.Fatalf("finish_task.InputSchema.Required = %v, want 'to' to be required", tool.InputSchema.Required)
+	}
+	raw, ok := tool.InputSchema.Properties["to"]
+	if !ok {
+		t.Fatal("finish_task schema is missing 'to' property")
+	}
+	prop, _ := raw.(map[string]any)
+	desc, _ := prop["description"].(string)
+	if !strings.Contains(desc, "done") || !strings.Contains(desc, "review") {
+		t.Errorf("finish_task 'to' description = %q, want done and review documented", desc)
+	}
+	enumRaw, ok := prop["enum"]
+	if !ok {
+		t.Fatalf("finish_task 'to' property missing enum: %#v", prop)
+	}
+	enumJSON, _ := json.Marshal(enumRaw)
+	if string(enumJSON) != `["done","review"]` {
+		t.Errorf("finish_task 'to' enum = %s, want [\"done\",\"review\"]", enumJSON)
 	}
 }
 

@@ -122,7 +122,7 @@ func isolateAttributionEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv(runnerTaskEnv, "")
 	t.Setenv(runnerCheckoutSessionEnv, "")
-	t.Setenv("FIDDLER_STATE_FILE", "")
+	t.Setenv(runnerStateFileEnv, "")
 	t.Setenv(checkoutFenceDirEnv, t.TempDir())
 }
 
@@ -169,13 +169,13 @@ func TestMemoryReadHeaders_WithoutEnvOnlyCaller(t *testing.T) {
 	}
 }
 
-func TestMemoryReadHeaders_TaskFallsBackToFiddlerState(t *testing.T) {
+func TestMemoryReadHeaders_TaskFallsBackToRunnerState(t *testing.T) {
 	isolateAttributionEnv(t)
-	path := filepath.Join(t.TempDir(), "fiddler.json")
+	path := filepath.Join(t.TempDir(), "runner-state.json")
 	if err := os.WriteFile(path, []byte(`{"task_id":"`+testTaskID+`","thread_id":"th"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("FIDDLER_STATE_FILE", path)
+	t.Setenv(runnerStateFileEnv, path)
 	hc, c := newHeaderCapture(t)
 
 	if _, err := c.RecallMemories(context.Background(), RecallMemoriesParams{Query: "q"}); err != nil {
@@ -183,7 +183,7 @@ func TestMemoryReadHeaders_TaskFallsBackToFiddlerState(t *testing.T) {
 	}
 	h := hc.take(t, "recall")
 	if got := h.Get("X-Mesh-Task-Id"); got != testTaskID {
-		t.Errorf("X-Mesh-Task-Id = %q, want the fiddler task %q", got, testTaskID)
+		t.Errorf("X-Mesh-Task-Id = %q, want the runner state task %q", got, testTaskID)
 	}
 	if _, present := h["X-Mesh-Session-Id"]; present {
 		t.Errorf("X-Mesh-Session-Id sent without %s", runnerCheckoutSessionEnv)
@@ -195,7 +195,19 @@ func TestMemoryReadHeaders_TaskFallsBackToFiddlerState(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := hc.take(t, "recall").Get("X-Mesh-Task-Id"); got != "11111111-2222-3333-4444-555555555555" {
-		t.Errorf("X-Mesh-Task-Id = %q, want %s to win over the fiddler file", got, runnerTaskEnv)
+		t.Errorf("X-Mesh-Task-Id = %q, want %s to win over the runner state file", got, runnerTaskEnv)
+	}
+
+	// Whitespace-only task_id in the state file must be ignored cleanly.
+	t.Setenv(runnerTaskEnv, "")
+	if err := os.WriteFile(path, []byte(`{"task_id":"   ","thread_id":"  "}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.RecallMemories(context.Background(), RecallMemoriesParams{Query: "q"}); err != nil {
+		t.Fatal(err)
+	}
+	if h := hc.take(t, "recall"); h.Get("X-Mesh-Task-Id") != "" {
+		t.Errorf("X-Mesh-Task-Id = %q, want absent for whitespace task_id", h.Get("X-Mesh-Task-Id"))
 	}
 }
 

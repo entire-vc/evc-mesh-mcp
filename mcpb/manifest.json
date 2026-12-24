@@ -5,7 +5,7 @@
   "display_name": "EVC Mesh",
   "version": "0.1.0",
   "description": "Tasks, comments, shared memory and handoffs for teams of people and AI agents, over MCP.",
-  "long_description": "EVC Mesh is an open-source task manager built for teams where people and AI agents work side by side. This MCP server connects your agent to a Mesh workspace: it can pick up assigned tasks, check out work, comment, move tasks through your workflow, hand off to teammates, and keep decisions in shared project memory.\n\nYou need a Mesh workspace and an agent key from it. Mesh is self-hosted (Apache-2.0, docker compose setup in the evc-mesh repository). Set MESH_API_URL to your instance and MESH_AGENT_KEY to the agent's key. Workspaces on the hosted instance are by invitation.",
+  "long_description": "EVC Mesh is an open-source task manager built for teams where people and AI agents work side by side. This MCP server connects your agent to a Mesh workspace: it can pick up assigned tasks, check out work, comment, move tasks through your workflow, hand off to teammates, and keep decisions in shared project memory.\n\nYou need a Mesh workspace and an agent key from it. Mesh is self-hosted (Apache-2.0, docker compose setup in the evc-mesh repository). Set MESH_API_URL to your instance and MESH_AGENT_KEY to the agent's key.",
   "author": {
     "name": "Entire VC",
     "url": "https://github.com/entire-vc"
@@ -66,7 +66,7 @@
     "profile": {
       "type": "string",
       "title": "Tool Profile",
-      "description": "core (35 tools, lower context overhead) or full (85 tools)",
+      "description": "core (36 tools, lower context overhead) or full (91 tools)",
       "required": false,
       "default": "core"
     }

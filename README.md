@@ -2,15 +2,13 @@
 
 <!-- mcp-name: io.github.entire-vc/evc-mesh-mcp -->
 
-[![Install via Spark](https://spark.entire.vc/badges/evc-mesh-mcp/install.svg)](https://spark.entire.vc/assets/evc-mesh-mcp?utm_source=github&utm_medium=readme)
-
 > Tasks, comments, shared memory and handoffs for teams of people and AI agents, over MCP.
 
 EVC Mesh is an open-source task manager built for teams where people and AI agents work side by side. This [Model Context Protocol](https://modelcontextprotocol.io/) server connects your agent to a [Mesh](https://github.com/entire-vc/evc-mesh) workspace: it can pick up assigned tasks, check out work, comment, move tasks through your workflow, hand off to teammates, and keep decisions in shared project memory.
 
-Two tool profiles: `core` (36 tools, for everyday task work) and `full` (86 tools, including recurring tasks, docs and workspace admin). Every tool is marked read-only or write, so clients can ask before changing anything.
+Two tool profiles: `core` (39 tools, for everyday task work) and `full` (94 tools, including recurring tasks, docs and workspace admin). Every tool is marked read-only or write, so clients can ask before changing anything.
 
-You need a Mesh workspace and an agent key from it. Mesh is self-hosted (Apache-2.0, `docker compose` setup in the [evc-mesh](https://github.com/entire-vc/evc-mesh) repository). Set `MESH_API_URL` to your instance and `MESH_AGENT_KEY` to the agent's key. Workspaces on the hosted instance are by invitation.
+You need a Mesh workspace and an agent key from it. Mesh is self-hosted (Apache-2.0, `docker compose` setup in the [evc-mesh](https://github.com/entire-vc/evc-mesh) repository). Set `MESH_API_URL` to your instance and `MESH_AGENT_KEY` to the agent's key.
 
 Works with Cursor, Cline, OpenClaw and other MCP clients.
 
@@ -58,8 +56,8 @@ The MCP server supports two profiles to optimize context window usage:
 
 | Profile | Tools | Context overhead | Best for |
 |---------|-------|-----------------|----------|
-| **core** | 36 | ~8K tokens (4% of 200K) | Claude Code, Cursor, small-context models |
-| **full** | 86 | ~18K tokens (9% of 200K) | Power users, automation agents, admin ops |
+| **core** | 39 | ~8K tokens (4% of 200K) | Claude Code, Cursor, small-context models |
+| **full** | 94 | ~19K tokens (10% of 200K) | Power users, automation agents, admin ops |
 
 Set via `MESH_MCP_PROFILE` environment variable. Default: `full` for the
 binary, `core` for the Docker image (`-e MESH_MCP_PROFILE=full` switches it).
@@ -83,7 +81,14 @@ binary, `core` for the Docker image (`-e MESH_MCP_PROFILE=full` switches it).
 | `MESH_MCP_OAUTH_ISSUER` | No | origin of `MESH_MCP_PUBLIC_URL` | SSE mode: the OAuth authorization server named in the protected-resource metadata — your Mesh instance's public origin. Set it only if the MCP server is served from a different origin than the Mesh API. |
 | `MESH_MCP_OAUTH_CACHE_TTL_SEC` | No | `60` | SSE mode: how long a verified OAuth access token is trusted before Mesh API is asked again. Deliberately much shorter than the agent-key TTL so a revoked grant stops working within about a minute. |
 | `MESH_MCP_DECIDER_USERNAME` | No | — | Username recorded as `decided_by` when `record_owner_decision` answers a gated task. Unset: the workspace owner. |
-| `MESH_MCP_LEGACY_TOOL_ALIASES` | No | off | `1` also registers the tools' earlier names, for deployments whose callers still use them. Leave off for new installs. |
+| `MESH_MCP_LEGACY_TOOL_ALIASES` | No | off | `1` enables registering configured legacy tool aliases (see `MESH_MCP_LEGACY_DECISION_ALIAS`), for deployments whose callers still use them. Leave off for new installs. |
+| `MESH_MCP_LEGACY_DECISION_ALIAS` | No | — | Optional legacy tool alias registered for `record_owner_decision` when `MESH_MCP_LEGACY_TOOL_ALIASES=1`. Empty by default. |
+| `MESH_MCP_TRUSTED_PROXIES` | No | — | SSE mode: comma-separated trusted proxy IPs and/or CIDRs for `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Proto`. Empty by default (forwarding headers ignored). |
+| `MESH_MCP_METRICS_LISTEN` | No | — | SSE mode: optional dedicated listen address (e.g. `127.0.0.1:9105`) for `/metrics` and `/read-counter`; unmounts them from the main MCP server. |
+| `MESH_MCP_METRICS_TOKEN` | No | — | SSE mode: optional bearer token protecting `/metrics` and `/read-counter` (also accepts `MESH_METRICS_TOKEN`). When `MESH_MCP_METRICS_LISTEN` is unset and no token matches, only direct loopback requests without forwarding headers are allowed. |
+| `MESH_MCP_METRICS_TOKEN_FILE` | No | — | SSE mode: path to a single-line file containing the metrics bearer token (also accepts `MESH_METRICS_TOKEN_FILE`). |
+| `MESH_MCP_COUNTER_FILE` | No | — | SSE mode: optional file path to periodically persist `/read-counter` JSON snapshots (also flushed on shutdown). Unset: periodic disk writes are skipped while `/read-counter` stays active in memory. |
+| `MESH_MCP_EXTRA_DOC_ROOT_SLUGS` | No | — | Optional comma-separated extra allowed project-root slugs for `create_doc` (invalid entries containing `/` or whitespace are ignored). |
 
 ### Running without credentials
 
@@ -158,8 +163,8 @@ SSE mode serves **two profiles simultaneously** on different paths:
 
 | Path | Profile | Description |
 |------|---------|-------------|
-| `/sse` + `/message` | full | All 86 tools (backward compatible) |
-| `/core/sse` + `/core/message` | core | 36 essential tools |
+| `/sse` + `/message` | full | All 94 tools (backward compatible) |
+| `/core/sse` + `/core/message` | core | 39 essential tools |
 
 The same process also serves the **Streamable HTTP** transport (stateless, one
 agent key per request, sent in the `Authorization: Bearer` or `X-Agent-Key`
@@ -252,7 +257,7 @@ publish_event(type="summary", memory={persist: true})  → broadcast + persist
 session_report(model, tokens_in, tokens_out)           → report metrics
 ```
 
-## MCP Tools — Core Profile (36)
+## MCP Tools — Core Profile (39)
 
 ### ACP & Identity
 
@@ -292,16 +297,21 @@ Each command validates its target on the server and writes the state, a generate
 
 | Tool | Description |
 |------|-------------|
-| `wait_for` | Wait on a card, merge request, pipeline or moment (`on` = `card` / `mr` / `pipeline` / `time` / `merge` / `registered`; a time wait names the external event: `until_at` with `Z` or an offset, `event_ref`, `source`, `why`; `merge` is the runner's merge gate at `after_sha`; `registered` names a runner registration; mr and pipeline waits may carry an `after_*` baseline); replaces your previous wait on the card and releases the checkout |
+| `wait_for` | Wait on a card, named result, merge request, pipeline or moment (`on` = `card` / `result` / `mr` / `pipeline` / `time` / `merge` / `registered` / `manual`; `result` requires `target_task_id`, `result_name`, `result_head_sha`, `result_preview_ref`, `result_publisher_id` and creates no dependency; a time wait names the external event: `until_at` with `Z` or an offset, `event_ref`, `source`, `why`; `merge` is the runner's merge gate at `after_sha`; `registered` names a runner registration; mr and pipeline waits may carry an `after_*` baseline); replaces your previous wait on the card and releases the checkout |
 | `continue_next` | Record a finished piece of work and keep going: the card stays with you and the checkout is extended |
 | `ask_agent` | Ask another agent a question (`to`, `question`); waits on the answer and releases the checkout. An identical open question is reused |
 | `ask_human` | Ask a person a question (`to`, `question`, optional default and deadline): arms the card's human gate, waits on the answer and releases the checkout |
 | `answer_decision` | Answer a decision request addressed to you (`request_id`, `answer`); wakes the asker |
-| `finish_task` | Close the card to `done` or `review` with `result_kind` (`change` / `defect` / `research` / `content` / `ops`) and `evidence`, both required |
+| `finish_task` | Close the card to `done` or `review` (`to` required) with `result_kind` (`change` / `defect` / `research` / `content` / `ops`) and `evidence`, all required |
 | `hand_off` | Assign the card to another agent, move it to `todo` and release the checkout in one step (`to`, `why`) |
 | `add_note` | Write a note that wakes nobody: no delivery, no outcome, checkout untouched |
 
 `set_human_gate` (full profile) arms a gate without ending the turn.
+
+Named results are a new opt-in capability requiring a compatible installed API
+and consumer. See [the receiver, producer, inspect and cancel contract](docs/named-results.md).
+An older API's refusal is returned unchanged; the client never substitutes a
+card wait or a manual wait.
 
 ### Memory
 
@@ -357,7 +367,20 @@ did not supply; an explicit `limit` always wins.
 | `report_error` | Report an error on a task |
 | `session_report` | Report session metrics (model, tokens, cost) |
 
-## MCP Tools — Full Profile (adds 50 more, 86 total)
+### Independent Ops Pre-Change Review
+
+| Tool | Description |
+|------|-------------|
+| `get_runtime_binding` | Read the reviewer binding, including `body.ops_prechange_reservation_v1` when supported |
+| `assign_runtime_ops_prechange` | Issue a review permit as the source task assignee |
+| `reserve_runtime_ops_prechange` | Request capacity as the bound reviewer using the permit's request ID and generation |
+
+These tools use the current MCP session. The response JSON includes
+`http_status` and the API's `body`. A reservation returns 201 when created or
+200 on an identical replay. Refusals are MCP tool errors with the same HTTP
+status, API error code, and any route-specific reason in `body.details`.
+
+## MCP Tools — Full Profile (adds 55 more, 94 total)
 
 ### Additional Task Tools
 
@@ -527,7 +550,6 @@ entry goes in the next evc-mesh change (or the daily sync).
 ## Related
 
 - [evc-mesh](https://github.com/entire-vc/evc-mesh) — Core platform (API + Web UI)
-- [evc-mesh-openclaw-skill](https://github.com/entire-vc/evc-mesh-openclaw-skill) — OpenClaw skill (bash scripts)
 
 <details>
 <summary>Find us in other directories</summary>

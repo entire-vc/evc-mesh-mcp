@@ -3,8 +3,10 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -40,6 +42,52 @@ func TestListTasksTool_ExposesListRevisionParam(t *testing.T) {
 		if req == "list_revision" {
 			t.Error("list_revision must stay optional — a fresh walk (page 1) has no prior revision to send")
 		}
+	}
+}
+
+func TestListTasksTool_SnapshotCursorRoundTrip(t *testing.T) {
+	projectID := uuid.NewString()
+	cursor := uuid.NewString() + ":1"
+	var queries []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queries = append(queries, r.URL.RawQuery)
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("cursor") == "" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{{"id": "first"}}, "next_cursor": cursor, "has_more": true,
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"items": []map[string]any{{"id": "second"}}, "has_more": false,
+		})
+	}))
+	defer srv.Close()
+	s := &Server{restClient: NewRESTClient(srv.URL, "test-key"), tracker: NewSessionTracker()}
+	first, err := s.handleListTasks(context.Background(), requestWith(map[string]any{
+		"project_id": projectID, "limit": 1, "full": true,
+	}))
+	if err != nil || first.IsError {
+		t.Fatalf("first page failed: %v, %v", err, first)
+	}
+	var page map[string]any
+	if err := json.Unmarshal([]byte(resultText(t, first)), &page); err != nil {
+		t.Fatal(err)
+	}
+	if page["next_cursor"] != cursor {
+		t.Fatalf("cursor lost from response: %v", page)
+	}
+	second, err := s.handleListTasks(context.Background(), requestWith(map[string]any{
+		"project_id": projectID, "limit": 1, "full": true, "cursor": page["next_cursor"], "list_revision": 7,
+	}))
+	if err != nil || second.IsError {
+		t.Fatalf("continuation failed: %v, %v", err, second)
+	}
+	if len(queries) != 2 || queries[0] != "page_size=1&snapshot=true" || !strings.Contains(queries[1], "cursor=") || strings.Contains(queries[1], "list_revision") {
+		t.Fatalf("snapshot query contract: %v", queries)
+	}
+	if !strings.Contains(resultText(t, second), "second") {
+		t.Fatal("continuation payload missing")
 	}
 }
 
@@ -93,7 +141,7 @@ func TestListTasksTool_RevisionRoundTrip(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"error": "list_revision_stale",
 				"message": "task_list_revision changed since this cursor was issued " +
-					"(had 3, now 7); restart pagination from page 1",
+					"(had 3, now 7); retry from page=1 without list_revision",
 				"requested_revision": 3,
 				"current_revision":   currentRevision,
 			})
@@ -114,7 +162,7 @@ func TestListTasksTool_RevisionRoundTrip(t *testing.T) {
 	if firstResult.IsError {
 		t.Fatalf("call 1 (fresh walk): unexpected error result: %s", resultText(t, firstResult))
 	}
-	if gotFirstCallQuery != "page_size=20" {
+	if gotFirstCallQuery != "page_size=20&snapshot=true" {
 		t.Fatalf("call 1: expected no list_revision on the fresh-walk request, got query %q", gotFirstCallQuery)
 	}
 
@@ -163,10 +211,141 @@ func TestListTasksTool_RevisionRoundTrip(t *testing.T) {
 			resultText(t, staleResult))
 	}
 	msg := resultText(t, staleResult)
-	for _, want := range []string{"list_revision", "restart pagination"} {
+	for _, want := range []string{"list_revision", "retry from page=1 without list_revision"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("call 3: error message = %q, expected it to mention %q — the 410's message body "+
 				"must reach the caller, not be replaced with a generic failure", msg, want)
 		}
+	}
+}
+
+func TestListTasksTool_ExposesSnapshotCursor(t *testing.T) {
+	tool := coreTool(t, "list_tasks")
+	if _, ok := tool.InputSchema.Properties["cursor"]; !ok {
+		t.Fatal("list_tasks must accept next_cursor from a snapshot page")
+	}
+}
+
+func TestHandOff_SchemaRequiresWhy(t *testing.T) {
+	tool := coreTool(t, "hand_off")
+	if !isRequired(tool, "why") {
+		t.Fatal("hand_off.why must be required")
+	}
+}
+
+// A compact page can cut inside an API page. Its continuation must point at
+// the first omitted snapshot row, including on the last server-side page.
+func TestListTasksSnapshot_CompactCutKeepsEveryRowReachable(t *testing.T) {
+	items := []any{}
+	for i := 0; i < 20; i++ {
+		items = append(items, map[string]any{"id": i, "title": strings.Repeat("x", 250)})
+	}
+	page := map[string]any{"items": items, "snapshot_cursor": "snapshot-id:20", "has_more": false}
+	capListTasksPage(page, 20, 2, "")
+	kept := len(page["items"].([]any))
+	if kept >= 20 || kept < 1 {
+		t.Fatalf("expected partial compact page, got %d", kept)
+	}
+	want := "snapshot-id:" + fmt.Sprint(20+kept)
+	if page["next_cursor"] != want {
+		t.Fatalf("next_cursor=%v, want %s", page["next_cursor"], want)
+	}
+	if page["has_more"] != true {
+		t.Fatal("omitted rows require has_more even on the final API page")
+	}
+	next, ok := page["next"].(map[string]any)
+	if !ok || next["cursor"] != want {
+		t.Fatalf("next=%v, want a snapshot cursor", page["next"])
+	}
+}
+
+// Exercise the transport and compact view together, following only the public
+// next_cursor until every original row has been returned exactly once.
+func TestListTasksSnapshot_CompactWalkContract(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		count    int
+		metadata bool
+	}{
+		{"multiple_pages", 40, true},
+		{"request_and_next_cursor_without_metadata", 40, false},
+		{"first_page_is_last", 12, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := uuid.NewString()
+			items := make([]map[string]any, tc.count)
+			for i := range items {
+				items[i] = map[string]any{"id": fmt.Sprint(i), "title": strings.Repeat("x", 250)}
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				offset := 0
+				if cursor := r.URL.Query().Get("cursor"); cursor != "" {
+					parts := strings.Split(cursor, ":")
+					if len(parts) != 2 || parts[0] != id {
+						http.Error(w, "wrong snapshot", http.StatusBadRequest)
+						return
+					}
+					var err error
+					offset, err = strconv.Atoi(parts[1])
+					if err != nil || offset < 0 || offset >= len(items) {
+						http.Error(w, "invalid offset", http.StatusBadRequest)
+						return
+					}
+				} else if r.URL.Query().Get("snapshot") != "true" {
+					http.Error(w, "snapshot required", http.StatusBadRequest)
+					return
+				}
+				if r.URL.Query().Get("page_size") != "20" {
+					http.Error(w, "page size changed", http.StatusBadRequest)
+					return
+				}
+				end := min(offset+20, len(items))
+				page := map[string]any{"items": items[offset:end], "total_count": len(items), "has_more": end < len(items)}
+				if tc.metadata {
+					page["snapshot_cursor"] = fmt.Sprintf("%s:%d", id, offset)
+				}
+				if end < len(items) {
+					page["next_cursor"] = fmt.Sprintf("%s:%d", id, end)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(page)
+			}))
+			defer srv.Close()
+			s := &Server{restClient: NewRESTClient(srv.URL, "test-key"), tracker: NewSessionTracker()}
+			cursor := ""
+			got := []string{}
+			finished := false
+			for call := 0; call <= tc.count; call++ {
+				result, err := s.handleListTasks(context.Background(), requestWith(map[string]any{
+					"project_id": uuid.Nil.String(), "limit": 20, "cursor": cursor,
+				}))
+				if err != nil || result.IsError {
+					t.Fatalf("call %d: %v, %v", call, err, result)
+				}
+				var page struct {
+					Items      []struct{ ID string } `json:"items"`
+					NextCursor string                `json:"next_cursor"`
+				}
+				if err := json.Unmarshal([]byte(resultText(t, result)), &page); err != nil {
+					t.Fatal(err)
+				}
+				for _, item := range page.Items {
+					got = append(got, item.ID)
+				}
+				cursor = page.NextCursor
+				if cursor == "" {
+					finished = true
+					break
+				}
+			}
+			if !finished || len(got) != tc.count {
+				t.Fatalf("walk finished=%v returned %d/%d rows: %v", finished, len(got), tc.count, got)
+			}
+			for i, row := range got {
+				if row != fmt.Sprint(i) {
+					t.Fatalf("row %d=%s; duplicate, omission or reordering", i, row)
+				}
+			}
+		})
 	}
 }

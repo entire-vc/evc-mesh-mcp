@@ -440,7 +440,7 @@ func TestFinishTask_LostAnswerResentWithSameKey(t *testing.T) {
 	f.dropAnswer = func(n int) bool { return n == 1 }
 	server, ctx := newIdemServer(t, f)
 	req := mcpsdk.CallToolRequest{}
-	req.Params.Arguments = map[string]any{"task_id": "task-1", "result_kind": "change", "evidence": "go test ./... ok"}
+	req.Params.Arguments = map[string]any{"task_id": "task-1", "result_kind": "change", "evidence": "go test ./... ok", "to": "done"}
 
 	res, err := server.handleFinishTask(ctx, req)
 	m := decodeResultMap(t, mustOK(t, res, err))
@@ -471,7 +471,7 @@ func TestFinishTask_KeyReusedClearsCheckout(t *testing.T) {
 	server, ctx := newIdemServer(t, f)
 	server.checkouts.Store("task-1", "tok-1")
 	req := mcpsdk.CallToolRequest{}
-	req.Params.Arguments = map[string]any{"task_id": "task-1", "result_kind": "change", "evidence": "go test ./... ok"}
+	req.Params.Arguments = map[string]any{"task_id": "task-1", "result_kind": "change", "evidence": "go test ./... ok", "to": "done"}
 
 	res, err := server.handleFinishTask(ctx, req)
 	m := decodeResultMap(t, mustOK(t, res, err))
