@@ -38,7 +38,7 @@ tests nested/typed/RawMessage filtering, both result slots, metadata, immutable
 inputs, snapshot deltas and capability forwarding through checkout/extend/release.
 
 The server runs as a local stdio binary or as a long-lived SSE / Streamable HTTP
-service (for the hosted product: `https://mesh.entire.host/mcp`). Both transports
+service (for example: `https://mesh.example.com/mcp`). Both transports
 use the same tool serialization. Replace binaries atomically;
 existing stdio processes retain the previous inode until restarted.
 

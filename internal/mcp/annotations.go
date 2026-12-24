@@ -30,6 +30,19 @@ const (
 // registered tool MUST have an entry — TestEveryToolIsAnnotated fails the
 // build otherwise, so a new tool can't ship without a deliberate choice.
 var toolKinds = map[string]toolKind{
+	"stage_result_export":           kindAdditive,
+	"preview_result_export":         kindRead,
+	"preview_result_export_content": kindRead,
+	"authorize_result_disclosure":   kindAdditive,
+	"publish_result_disclosure":     kindOverwriteIdempotent,
+	"revoke_result_disclosure":      kindOverwriteIdempotent,
+	"get_result_disclosure":         kindRead,
+	"get_result_disclosure_content": kindRead,
+
+	"get_runtime_binding":           kindRead,
+	"assign_runtime_ops_prechange":  kindAdditiveIdempotent,
+	"reserve_runtime_ops_prechange": kindAdditiveIdempotent,
+
 	// read-only
 	"export_workspace_config":         kindRead,
 	"get_artifact":                    kindRead,
@@ -111,7 +124,6 @@ var toolKinds = map[string]toolKind{
 	"hand_off":                  kindOverwrite,
 	"import_workspace_config":   kindOverwrite,
 	toolRecordOwnerDecision:     kindOverwrite,
-	toolLegacyDecisionAlias:     kindOverwrite,
 	"assign_task":               kindOverwriteIdempotent,
 	"clear_human_gate":          kindOverwriteIdempotent,
 	"clear_start_after":         kindOverwriteIdempotent,
@@ -151,12 +163,32 @@ func annotationFor(k toolKind) mcpsdk.ToolAnnotation {
 	return a
 }
 
+// toolKindFor looks up the behaviour classification for a registered tool name,
+// including an opt-in legacy decision alias configured at runtime.
+func toolKindFor(name string) (toolKind, bool) {
+	if k, ok := toolKinds[name]; ok {
+		return k, true
+	}
+	if alias := legacyDecisionAlias(); alias != "" && name == alias {
+		return kindOverwrite, true
+	}
+	return 0, false
+}
+
 // addTool registers a tool with its behaviour annotations applied from
 // toolKinds. A tool missing from toolKinds is registered without hints (the
 // MCP default is the most cautious reading); the test above keeps that from
 // happening silently.
 func (s *Server) addTool(tool mcpsdk.Tool, handler mcpserver.ToolHandlerFunc) {
-	if k, ok := toolKinds[tool.Name]; ok {
+	if tool.Name == "wait_for" && s.sharedResults {
+		on := tool.InputSchema.Properties["on"].(map[string]any)
+		kinds := on["enum"].([]string)
+		on["enum"] = append(append([]string(nil), kinds...), "shared_result")
+		tool.InputSchema.Properties["disclosure_id"] = sharedUUID.schema
+		tool.InputSchema.Properties["shared_result_binding"] = sharedBindingRule.schema
+		tool.Description += " on=shared_result requires disclosure_id, the complete closed shared_result_binding and a nonempty exact session_id. It uses only an explicit owner-consented grant; never substitute result, card or manual. All unrelated fields are refused."
+	}
+	if k, ok := toolKindFor(tool.Name); ok {
 		ann := annotationFor(k)
 		ann.Title = tool.Annotations.Title
 		tool.Annotations = ann

@@ -65,7 +65,7 @@ func TestCapListTasksPage_ContinuationIsExact(t *testing.T) {
 			items[i] = map[string]any{"id": uuid.New().String(), "title": "a fairly long title for a card in the list, long enough that a page of them cannot fit one budget"}
 		}
 		page := map[string]any{"items": items}
-		capListTasksPage(page, tc.limit, tc.page)
+		capListTasksPage(page, tc.limit, tc.page, "")
 		k, ok := page["truncated_to"].(int)
 		if !ok {
 			t.Fatalf("limit=%d page=%d: page was not capped", tc.limit, tc.page)
@@ -90,12 +90,12 @@ func TestCapListTasksPage_ZeroLimitNeverGuessesOffset(t *testing.T) {
 		return map[string]any{"items": items}
 	}
 	later := mk()
-	capListTasksPage(later, 0, 3)
+	capListTasksPage(later, 0, 3, "")
 	if later["truncated_to"] != nil || len(later["items"].([]any)) != 25 {
 		t.Fatalf("limit=0 page>1 must be returned whole, got truncated_to=%v", later["truncated_to"])
 	}
 	first := mk()
-	capListTasksPage(first, 0, 1)
+	capListTasksPage(first, 0, 1, "")
 	k, ok := first["truncated_to"].(int)
 	if !ok || first["next"].(map[string]any)["page"] != 2 || first["next"].(map[string]any)["limit"] != k {
 		t.Fatalf("limit=0 page 1 must continue at (limit=k, page=2): %v", first["next"])

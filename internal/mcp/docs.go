@@ -5,9 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
+	"os"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/google/uuid"
 	mcpsdk "github.com/mark3labs/mcp-go/mcp"
@@ -514,6 +519,57 @@ func (s *Server) handleGetDoc(ctx context.Context, request mcpsdk.CallToolReques
 // create_doc
 // ============================================================================
 
+const (
+	canonicalDocFolders = "specs, decisions, plans, research, reports, guides, e2e, registry, archive"
+	docFolderCanonHelp  = "Use a canonical folder (" + canonicalDocFolders + ") for project documents. " +
+		"The project root is reserved for those folders and state or product-state."
+	docArtifactHelp = "Use upload_artifact on the task for one-off diffs, logs, probes, and screenshots."
+)
+
+var (
+	allowedDocRootSlugs = strings.Split(canonicalDocFolders+", state, product-state", ", ")
+	probeDocPattern     = regexp.MustCompile(`(?i)^zz[-_]|delete\s*me|^(ac\d+|f\d+)[-_]probe|\bselftest\b`)
+)
+
+func isValidExtraDocRootSlug(slug string) bool {
+	if slug == "" || strings.Contains(slug, "/") {
+		return false
+	}
+	for _, r := range slug {
+		if unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// effectiveAllowedDocRootSlugs returns the default allowed root slugs plus any
+// operator-configured extras from MESH_MCP_EXTRA_DOC_ROOT_SLUGS (comma-separated).
+// Invalid entries (empty, containing '/', or containing whitespace) are ignored.
+func effectiveAllowedDocRootSlugs() []string {
+	out := make([]string, 0, len(allowedDocRootSlugs))
+	out = append(out, allowedDocRootSlugs...)
+	extra := strings.TrimSpace(os.Getenv("MESH_MCP_EXTRA_DOC_ROOT_SLUGS"))
+	if extra == "" {
+		return out
+	}
+	for _, raw := range strings.Split(extra, ",") {
+		slug := strings.ToLower(strings.TrimSpace(raw))
+		if slug == "" {
+			continue
+		}
+		if !isValidExtraDocRootSlug(slug) {
+			log.Printf("WARNING: ignoring invalid MESH_MCP_EXTRA_DOC_ROOT_SLUGS entry %q", raw)
+			continue
+		}
+		if slices.Contains(out, slug) {
+			continue
+		}
+		out = append(out, slug)
+	}
+	return out
+}
+
 func (s *Server) handleCreateDoc(ctx context.Context, request mcpsdk.CallToolRequest) (*mcpsdk.CallToolResult, error) {
 	projectID := mcpsdk.ParseString(request, "project_id", "")
 	if projectID == "" {
@@ -528,11 +584,13 @@ func (s *Server) handleCreateDoc(ctx context.Context, request mcpsdk.CallToolReq
 		"title": title,
 		"body":  mcpsdk.ParseString(request, "body", ""),
 	}
-	if slug := mcpsdk.ParseString(request, "slug", ""); slug != "" {
-		payload["slug"] = slug
+	requestSlug := mcpsdk.ParseString(request, "slug", "")
+	if requestSlug != "" {
+		payload["slug"] = requestSlug
 	}
-	if parent := mcpsdk.ParseString(request, "parent_id", ""); parent != "" {
-		payload["parent_id"] = parent
+	parentID := mcpsdk.ParseString(request, "parent_id", "")
+	if parentID != "" {
+		payload["parent_id"] = parentID
 	}
 	if hasArgument(request, "position") {
 		payload["position"] = int(mcpsdk.ParseFloat64(request, "position", 0))
@@ -547,7 +605,30 @@ func (s *Server) handleCreateDoc(ctx context.Context, request mcpsdk.CallToolReq
 	// spends context on text they already have. `version` is kept and is the
 	// point of the reply — it is what the next update_doc passes as base_version,
 	// so a create followed by an edit needs no read in between.
-	return jsonResult(stripKeys(doc, docListNoiseKeys))
+	result := stripKeys(doc, docListNoiseKeys)
+	slug := asString(doc, "slug")
+	if slug == "" {
+		slug = requestSlug
+	}
+	allowedRootSlugs := effectiveAllowedDocRootSlugs()
+	switch {
+	case probeDocPattern.MatchString(slug) || probeDocPattern.MatchString(title):
+		result["warning"] = map[string]any{
+			"code":               "probe_document",
+			"message":            "Document created. Its slug or title matches a temporary probe pattern.",
+			"allowed_root_slugs": allowedRootSlugs,
+			"next_step":          docArtifactHelp + " Archive the temporary document after saving the artifact.",
+		}
+	case parentID == "" && !slices.Contains(allowedRootSlugs, strings.ToLower(slug)):
+		result["warning"] = map[string]any{
+			"code":               "noncanonical_root_document",
+			"message":            "Document created at the project root with a noncanonical slug.",
+			"allowed_root_slugs": allowedRootSlugs,
+			"next_step": "Find the canonical folder UUID with list_docs. Move the document with update_doc using its id as doc, " +
+				"the folder UUID as parent_id, and the returned version as base_version. " + docArtifactHelp,
+		}
+	}
+	return jsonResult(result)
 }
 
 // ============================================================================

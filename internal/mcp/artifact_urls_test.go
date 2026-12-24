@@ -18,7 +18,7 @@ func artifactWithTR() map[string]any {
 		"id":            "a1",
 		"download_path": "/api/v1/artifacts/a1/download",
 		"metadata": map[string]any{
-			"tr_public_url": "https://docs.entire.vc/spark/x/file.txt",
+			"tr_public_url": "https://docs.example.com/spark/x/file.txt",
 			"note":          "kept",
 		},
 	}
@@ -39,7 +39,7 @@ func TestShapeArtifact_MovesTheBrowserOnlyURLOutOfMetadata(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected a browser_only_url block, got %v", got)
 	}
-	if b["url"] != "https://docs.entire.vc/spark/x/file.txt" {
+	if b["url"] != "https://docs.example.com/spark/x/file.txt" {
 		t.Errorf("the URL itself must still be reachable for a human: %v", b)
 	}
 	note, _ := b["note"].(string)

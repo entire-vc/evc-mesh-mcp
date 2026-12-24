@@ -25,7 +25,7 @@ import (
 
 // Profile constants for MCP server tool sets.
 const (
-	// ProfileCore registers only the 36 essential tools for lightweight agents.
+	// ProfileCore registers only the essential tools for lightweight agents.
 	ProfileCore = "core"
 	// ProfileFull registers all tools (core + advanced). This is the default.
 	ProfileFull = "full"
@@ -125,7 +125,8 @@ type Server struct {
 	readCache *taskReadCache
 	// uploadTasks maps an artifact upload_id to its task, so confirm_upload
 	// sends that card's checkout fence without the agent repeating task_id.
-	uploadTasks uploadTaskMap
+	uploadTasks   uploadTaskMap
+	sharedResults bool
 }
 
 // getSession returns the AgentSession for the current request.
@@ -157,7 +158,7 @@ type ServerConfig struct {
 	Session *AgentSession
 	// RESTClient is the HTTP client used to call the Mesh REST API.
 	RESTClient *RESTClient
-	// Profile controls which tools are registered: "core" (36 essential tools)
+	// Profile controls which tools are registered: "core" (essential tools)
 	// or "full" (all tools, default).
 	Profile string
 	// SetupHint, when non-empty, puts the server in unconfigured mode: it
@@ -176,6 +177,12 @@ type ServerConfig struct {
 	// process return only what changed since the previous read. Set it only
 	// for stdio (one process = one client session).
 	SessionReadCache bool
+	// SharedResultCapability and SharedResultExposure are separate opt-ins.
+	// Both default off. Registration additionally requires an authenticated
+	// stdio session and a strict positive API capability response. SSE remains
+	// disabled until it can negotiate discovery per authenticated connection.
+	SharedResultCapability bool
+	SharedResultExposure   bool
 }
 
 // NewServer creates a new MCP server with tools registered according to the profile.
@@ -191,12 +198,16 @@ func NewServer(cfg ServerConfig) *Server {
 	}
 
 	s := &Server{
-		session:     cfg.Session,
-		restClient:  cfg.RESTClient,
-		tracker:     NewSessionTracker(),
-		ReadCounter: NewReadCounter(),
-		profile:     profile,
-		localFiles:  cfg.LocalFiles,
+		session:       cfg.Session,
+		restClient:    cfg.RESTClient,
+		tracker:       NewSessionTracker(),
+		ReadCounter:   NewReadCounter(),
+		profile:       profile,
+		localFiles:    cfg.LocalFiles,
+		sharedResults: cfg.SharedResultCapability && cfg.SharedResultExposure && cfg.Session != nil,
+	}
+	if s.sharedResults {
+		s.sharedResults = s.negotiateSharedResults()
 	}
 	if cfg.SessionReadCache {
 		s.readCache = newTaskReadCache()
@@ -205,6 +216,10 @@ func NewServer(cfg ServerConfig) *Server {
 	s.mcpServer = mcpserver.NewMCPServer(serverName, ServerVersion(), s.serverOptions(cfg)...)
 
 	s.registerCoreTools()
+	s.registerRuntimeBindingTools()
+	if s.sharedResults {
+		s.registerSharedResultTools()
+	}
 	if profile == ProfileFull {
 		s.registerAdvancedTools()
 	}
@@ -271,7 +286,7 @@ func (s *Server) MCPServer() *mcpserver.MCPServer {
 	return s.mcpServer
 }
 
-// registerCoreTools registers the 36 essential tools with optimized, directive descriptions.
+// registerCoreTools registers the essential tools with optimized, directive descriptions.
 func (s *Server) registerCoreTools() {
 	// --- ACP / Session tools ---
 	s.addTool(mcpsdk.NewTool("heartbeat",
@@ -335,8 +350,9 @@ func (s *Server) registerCoreTools() {
 		mcpsdk.WithNumber("limit", mcpsdk.Description("Max results to return (default 20). The compact view caps limit at 50 — a larger value is clamped and the response says so via limit_clamped_to; pass full=true for up to 200 per page.")),
 		mcpsdk.WithString("sort", mcpsdk.Description("Sort field: created_at, updated_at, priority, due_date.")),
 		mcpsdk.WithString("order", mcpsdk.Description("Sort direction: asc (default) or desc. Without this, a project larger than `limit` returns its OLDEST tasks, so \"what changed recently\" walks come back empty and look clean. An invalid value is REFUSED by the API, not silently treated as asc.")),
-		mcpsdk.WithNumber("page", mcpsdk.Description("1-based page number (default 1). The response reports total_pages; without this parameter every page beyond the first was unreachable while the envelope kept advertising them.")),
-		mcpsdk.WithNumber("list_revision", mcpsdk.Description("The list_revision echoed back on a previous page of this same project-scoped walk (see the response's list_revision field). Pass it back to continue that walk. If the project's tasks changed since that page was issued, the call is REFUSED with list_revision_stale (HTTP 410) instead of silently returning an inconsistent page — restart pagination from page 1 (omit this field) on that error. Omit on the first page of a fresh walk. Ignored for workspace_id search.")),
+		mcpsdk.WithNumber("page", mcpsdk.Description("Legacy 1-based page number (default 1). For project snapshots, continue with next_cursor instead; page remains available for workspace search and legacy revision walks.")),
+		mcpsdk.WithString("cursor", mcpsdk.Description("Continue a project-scoped snapshot: copy next_cursor from the previous response and keep the same filters, sort and limit. The snapshot remains consistent through unrelated card changes for up to 15 minutes. Omit on the first call. An expired cursor requires a fresh walk. Not supported with workspace_id.")),
+		mcpsdk.WithNumber("list_revision", mcpsdk.Description("Legacy revision check for page-based project walks. Prefer cursor from next_cursor: a snapshot survives card changes. Omit this field when using cursor. Ignored for workspace_id search.")),
 		mcpsdk.WithBoolean("full", mcpsdk.Description("Return complete items (full descriptions and non-capability envelope fields) instead of compact items."), mcpsdk.DefaultBool(false)),
 	), s.tracked("list_tasks", s.handleListTasks))
 
@@ -519,7 +535,7 @@ func (s *Server) registerCoreTools() {
 			"A relevance:<n> TAG with n >= 0.8 does feed importance_score by +0.10; this numeric parameter does not.")),
 		mcpsdk.WithString("expires_at", mcpsdk.Description("RFC3339 timestamp or Go duration (e.g. '72h') when this memory should expire. Hidden from recall and get_memory the moment it expires; physically deleted by the background cleanup (every 6 h) 7 days after expiry. To take an entry out of recall so it can be brought back, use archive_memory instead.")),
 		mcpsdk.WithString("source_url", mcpsdk.Description("Optional URL/path to the source of this knowledge (task ID, PR, file path).")),
-		mcpsdk.WithString("source_task_id", mcpsdk.Description("UUID of the Mesh task that produced this memory. Auto-populated from the runner state file (FIDDLER_STATE_FILE) or the active checkout. Enables Amendment 2/3 KG edge hooks.")),
+		mcpsdk.WithString("source_task_id", mcpsdk.Description("UUID of the Mesh task that produced this memory. Auto-populated from the runner state file (MESH_RUNNER_STATE_FILE) or the active checkout. Enables Amendment 2/3 KG edge hooks.")),
 		mcpsdk.WithString("thread_id", mcpsdk.Description("Thread identifier for same-session memory grouping. Auto-populated from the runner state file when omitted.")),
 		mcpsdk.WithBoolean("attach_context", mcpsdk.Description("When false, disables auto-injection of thread_id and source_task_id. Use for cross-cutting records not tied to the active task."), mcpsdk.DefaultBool(true)),
 		mcpsdk.WithString("reason", mcpsdk.Description("Why this memory is worth writing — what a future thread should be able to do with it, or what changed if you are correcting an existing key. Recorded on the revision alongside the content, so a later reader can judge whether the entry still applies instead of guessing from the text alone. Optional today and about to become required; write it now.")),
@@ -557,10 +573,11 @@ func (s *Server) registerCoreTools() {
 		mcpsdk.WithBoolean("attach_context", mcpsdk.Description("When false, disables auto-injection of thread_id and source_task_id."), mcpsdk.DefaultBool(true)),
 	), s.tracked("set_project_knowledge", s.handleSetProjectKnowledge))
 
-	// record_owner_decision is the public name. The legacy name is registered only
-	// when the operator opts in (MESH_MCP_LEGACY_TOOL_ALIASES=1) so an existing
-	// deployment's callers keep working, while the published binary — what
-	// catalogs list via tools/list — never shows it.
+	// record_owner_decision is the public name. A legacy alias is registered
+	// only when the operator enables MESH_MCP_LEGACY_TOOL_ALIASES=1 and sets
+	// MESH_MCP_LEGACY_DECISION_ALIAS, so existing deployments' callers keep
+	// working while the published binary — what catalogs list via tools/list —
+	// never exposes deployment-specific aliases.
 	decisionOpts := []mcpsdk.ToolOption{
 		mcpsdk.WithDescription("Record a directive from the workspace owner as a canonical decision in project_knowledge. Broadcasts to specified agents via propagate_to tags. privacy:private records are stored but EXCLUDED from get_canonical_updates. Auto-flags private if text contains secrets. If task_id is given, also records this as a human_gate decision on that task (docs/human-gate-decision-recorded.md in evc-mesh) — releases the gate as a consequence if it's currently live, and links back via canonical_key. Best-effort: a failure here is reported in the result but does not undo the canonical write."),
 		mcpsdk.WithString("text", mcpsdk.Required(), mcpsdk.Description("Full text of the decision/directive.")),
@@ -573,9 +590,9 @@ func (s *Server) registerCoreTools() {
 	}
 	s.addTool(mcpsdk.NewTool(toolRecordOwnerDecision, decisionOpts...),
 		s.tracked(toolRecordOwnerDecision, s.handleRecordOwnerDecision))
-	if legacyToolAliasesEnabled() {
-		s.addTool(mcpsdk.NewTool(toolLegacyDecisionAlias, decisionOpts...),
-			s.tracked(toolLegacyDecisionAlias, s.handleRecordOwnerDecision))
+	if alias := legacyDecisionAlias(); alias != "" {
+		s.addTool(mcpsdk.NewTool(alias, decisionOpts...),
+			s.tracked(alias, s.handleRecordOwnerDecision))
 	}
 
 	s.addTool(mcpsdk.NewTool("get_canonical_updates",
@@ -673,12 +690,16 @@ func (s *Server) registerAdvancedTools() {
 	), s.tracked("search_docs", s.handleSearchDocs))
 
 	s.addTool(mcpsdk.NewTool("create_doc",
-		mcpsdk.WithDescription("Create a document in a project. Returns its metadata and version — the version is what update_doc takes as base_version, so a create followed by an edit needs no read in between. The body you sent is not echoed back. slug is ONE path segment and must not contain '/' (the request is refused with 400): a document in a folder is created with parent_id set to the parent's id, and is then reachable as <parent-slug>/<slug>."),
+		mcpsdk.WithDescription("Create a document in a project. Returns metadata and version for update_doc base_version. "+
+			"Supply the folder UUID as parent_id to create a document at <parent-slug>/<slug>. A slug is one path segment and '/' is refused with 400. "+
+			docFolderCanonHelp+" "+docArtifactHelp+" "+
+			"The response includes a structured warning for a noncanonical root slug or a temporary probe slug or title."),
 		mcpsdk.WithString("project_id", mcpsdk.Required(), mcpsdk.Description("Project UUID.")),
 		mcpsdk.WithString("title", mcpsdk.Required(), mcpsdk.Description("Document title.")),
 		mcpsdk.WithString("body", mcpsdk.Description("Markdown body.")),
 		mcpsdk.WithString("slug", mcpsdk.Description("One URL segment, derived from the title if omitted. '/' is not allowed (400) — nest with parent_id instead.")),
-		mcpsdk.WithString("parent_id", mcpsdk.Description("Parent document UUID, to nest this one under it.")),
+		mcpsdk.WithString("parent_id", mcpsdk.Description("Parent document UUID. Find the folder UUID with list_docs. "+
+			docFolderCanonHelp+" "+docArtifactHelp)),
 		mcpsdk.WithNumber("position", mcpsdk.Description("Sort position among siblings.")),
 	), s.tracked("create_doc", s.handleCreateDoc))
 
@@ -868,7 +889,7 @@ func (s *Server) registerAdvancedTools() {
 		mcpsdk.WithString("sha256", mcpsdk.Description("Optional hex sha256 of the DECODED bytes. Verified before upload; a mismatch fails the call. Recommended for binary, since it is the only check that catches a payload truncated in transit.")),
 		mcpsdk.WithString("artifact_type", mcpsdk.Description("Category used to label and filter the artifact: file (default), code, log, report, link, image or data. It does not affect how content is decoded; encoding and mime_type do."), mcpsdk.DefaultString("file")),
 		mcpsdk.WithString("mime_type", mcpsdk.Description("MIME type. Auto-detected from name if omitted. For png/jpeg/gif/pdf/zip the content is checked against the type's magic bytes and the upload is refused on a mismatch.")),
-		mcpsdk.WithObject("metadata", mcpsdk.Description("Additional metadata, stored on the artifact as JSON.")),
+		mcpsdk.WithObject("metadata", mcpsdk.Description("Additional metadata, stored on the artifact as JSON. For a named result (wait_for on=result), use artifact_type=data and mesh_named_result={version:1,outcome:approved|rejected,head_sha:<exact SHA>,preview_ref:<exact reference>,source_url:<https evidence URL>}; task_id/name must match the source/binding. UploadedBy comes from authentication, never metadata. The reserved envelope and result identity are immutable after creation; rejected is a refusal, not merge permission. Requires a compatible installed API and consumer.")),
 	), s.tracked("upload_artifact", s.handleUploadArtifact))
 
 	s.addTool(mcpsdk.NewTool("list_artifacts",

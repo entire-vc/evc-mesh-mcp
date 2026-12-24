@@ -21,7 +21,7 @@ func artifactBackendJSON(id string) map[string]any {
 		"id":            id,
 		"name":          "out.txt",
 		"download_path": "/api/v1/artifacts/" + id + "/download",
-		"metadata":      map[string]any{"tr_public_url": "https://docs.entire.vc/spark/t/out.txt"},
+		"metadata":      map[string]any{"tr_public_url": "https://docs.example.com/spark/t/out.txt"},
 	}
 }
 
@@ -64,7 +64,7 @@ func assertBrowserOnly(t *testing.T, body string) {
 	if strings.Contains(body, `"metadata":{"tr_public_url"`) || strings.Contains(body, `"tr_public_url":`) {
 		t.Errorf("tr_public_url must not appear under metadata in agent output:\n%s", body)
 	}
-	if !strings.Contains(body, `"browser_only_url"`) || !strings.Contains(body, "docs.entire.vc/spark/t/out.txt") {
+	if !strings.Contains(body, `"browser_only_url"`) || !strings.Contains(body, "docs.example.com/spark/t/out.txt") {
 		t.Errorf("the human URL must remain, labelled browser_only_url:\n%s", body)
 	}
 	if !strings.Contains(body, `"download_path":"/api/v1/artifacts/`) {

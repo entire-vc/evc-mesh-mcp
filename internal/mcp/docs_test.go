@@ -745,3 +745,34 @@ func TestDocToolDescriptions_ExplainMovedToAnd409AndSlash(t *testing.T) {
 		}
 	}
 }
+
+func TestCreateDocDescription_ExplainsFolderCanon(t *testing.T) {
+	for _, tool := range newTestServerTools(t) {
+		if tool.Name != "create_doc" {
+			continue
+		}
+		parent, _ := tool.InputSchema.Properties["parent_id"].(map[string]any)
+		for name, description := range map[string]string{
+			"tool": tool.Description, "parent_id": fmt.Sprint(parent["description"]),
+		} {
+			for _, want := range []string{
+				"specs, decisions, plans, research, reports, guides, e2e, registry, archive",
+				"state", "product-state", "upload_artifact", "root",
+			} {
+				if !strings.Contains(description, want) {
+					t.Errorf("%s description does not mention %q", name, want)
+				}
+			}
+			if strings.Contains(strings.ToLower(description), "obsidian") {
+				t.Errorf("%s description must not contain workspace-specific root slug: %q", name, description)
+			}
+		}
+		for _, want := range []string{"diffs", "logs", "probes", "screenshots", "task", "warning"} {
+			if !strings.Contains(tool.Description, want) {
+				t.Errorf("tool description does not mention %q", want)
+			}
+		}
+		return
+	}
+	t.Fatal("create_doc is not registered")
+}

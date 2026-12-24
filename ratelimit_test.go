@@ -318,20 +318,231 @@ func TestRequireAgentKey_UnknownGoodKeyStillSpendsBudgetBeforeFirstSuccess(t *te
 	}
 }
 
-func TestClientIP_PrefersForwardedFor(t *testing.T) {
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.RemoteAddr = "127.0.0.1:12345"
-	req.Header.Set("X-Forwarded-For", "203.0.113.9, 127.0.0.1")
-	if got := clientIP(req); got != "203.0.113.9" {
-		t.Errorf("clientIP() = %q, want the original client 203.0.113.9 (leftmost XFF entry)", got)
+func TestParseTrustedProxies_InvalidEntriesIgnoredSafely(t *testing.T) {
+	tp := parseTrustedProxies(" , not-an-ip , 999.999.999.999 , 192.0.2.1/99 , 127.0.0.1 , 198.51.100.0/24 ")
+	if len(tp.prefixes) != 2 {
+		t.Fatalf("got %d prefixes, want 2 valid ones", len(tp.prefixes))
 	}
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "198.51.100.42:8080"
+	req.Header.Set("X-Forwarded-For", "203.0.113.10")
+	if got := clientIP(req, tp); got != "203.0.113.10" {
+		t.Errorf("trusted CIDR peer: clientIP() = %q, want 203.0.113.10", got)
+	}
+
+	// All-invalid config must never fail open.
+	empty := parseTrustedProxies("bogus, 203.0.113.1/33")
+	req.RemoteAddr = "127.0.0.1:12345"
+	if got := clientIP(req, empty); got != "127.0.0.1" {
+		t.Errorf("all-invalid trusted proxies must ignore XFF: got %q, want 127.0.0.1", got)
+	}
+}
+
+func TestClientIP_IgnoresForwardedHeadersWithoutTrustedProxy(t *testing.T) {
+	for name, tp := range map[string]*trustedProxies{
+		"nil":   nil,
+		"empty": parseTrustedProxies(""),
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.RemoteAddr = "127.0.0.1:12345"
+			req.Header.Set("X-Forwarded-For", "203.0.113.9")
+			req.Header.Set("X-Real-Ip", "203.0.113.10")
+			if got := clientIP(req, tp); got != "127.0.0.1" {
+				t.Errorf("clientIP() = %q, want 127.0.0.1 (headers must be ignored)", got)
+			}
+		})
+	}
+}
+
+func TestClientIP_IgnoresSpoofedHeadersFromUntrustedPeer(t *testing.T) {
+	tp := parseTrustedProxies("127.0.0.1, 198.51.100.0/24")
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "203.0.113.77:54321"
+	req.Header.Set("X-Forwarded-For", "192.0.2.5, 127.0.0.1")
+	req.Header.Set("X-Real-Ip", "192.0.2.6")
+	if got := clientIP(req, tp); got != "203.0.113.77" {
+		t.Errorf("untrusted peer spoofed XFF/X-Real-Ip: got %q, want 203.0.113.77", got)
+	}
+}
+
+func TestClientIP_TrustedProxyParsesXFFRightToLeft(t *testing.T) {
+	tp := parseTrustedProxies("127.0.0.1, 198.51.100.0/24")
+
+	t.Run("skips trusted hops and ignores spoofed leftmost XFF", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("X-Forwarded-For", "192.0.2.1, 203.0.113.9, 198.51.100.12, 127.0.0.1")
+		if got := clientIP(req, tp); got != "203.0.113.9" {
+			t.Errorf("clientIP() = %q, want 203.0.113.9 (rightmost untrusted XFF)", got)
+		}
+	})
+
+	t.Run("multiple XFF headers parsed right to left", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Add("X-Forwarded-For", "192.0.2.1")
+		req.Header.Add("X-Forwarded-For", "203.0.113.15, 198.51.100.3")
+		if got := clientIP(req, tp); got != "203.0.113.15" {
+			t.Errorf("clientIP() = %q, want 203.0.113.15", got)
+		}
+	})
+
+	t.Run("all XFF hops trusted falls back to valid X-Real-Ip", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("X-Forwarded-For", "198.51.100.2, 127.0.0.1")
+		req.Header.Set("X-Real-Ip", "203.0.113.21")
+		if got := clientIP(req, tp); got != "203.0.113.21" {
+			t.Errorf("clientIP() = %q, want 203.0.113.21 from X-Real-Ip", got)
+		}
+	})
+
+	t.Run("invalid XFF and invalid X-Real-Ip fall back to peer IP", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("X-Forwarded-For", "203.0.113.9, not-an-ip")
+		req.Header.Set("X-Real-Ip", "still-invalid")
+		if got := clientIP(req, tp); got != "127.0.0.1" {
+			t.Errorf("clientIP() = %q, want peer 127.0.0.1", got)
+		}
+	})
+
+	t.Run("invalid XFF does not fall back to spoofed X-Real-Ip", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("X-Forwarded-For", "203.0.113.9, garbage-hop")
+		req.Header.Set("X-Real-Ip", "192.0.2.99")
+		if got := clientIP(req, tp); got != "127.0.0.1" {
+			t.Errorf("invalid XFF fell back to X-Real-Ip: got %q, want peer 127.0.0.1", got)
+		}
+	})
+
+	t.Run("trusted proxy IP in X-Real-Ip is skipped in favour of peer IP", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("X-Forwarded-For", "198.51.100.2, 127.0.0.1")
+		req.Header.Set("X-Real-Ip", "198.51.100.5")
+		if got := clientIP(req, tp); got != "127.0.0.1" {
+			t.Errorf("clientIP() = %q, want peer 127.0.0.1", got)
+		}
+	})
+
+	t.Run("IPv6 XFF and trusted IPv6 CIDR", func(t *testing.T) {
+		tp6 := parseTrustedProxies("2001:db8:1::/48")
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = "[2001:db8:1::2]:443"
+		req.Header.Set("X-Forwarded-For", "2001:db8:2::99, 2001:db8::10, 2001:db8:1::5")
+		if got := clientIP(req, tp6); got != "2001:db8::10" {
+			t.Errorf("IPv6 XFF: clientIP() = %q, want 2001:db8::10", got)
+		}
+	})
+
+	t.Run("IPv4-mapped IPv6 CIDR unmapped in trustedProxies", func(t *testing.T) {
+		tp4in6 := parseTrustedProxies("::ffff:198.51.100.0/120")
+		for _, peer := range []string{"198.51.100.5:8080", "[::ffff:198.51.100.5]:8080"} {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.RemoteAddr = peer
+			req.Header.Set("X-Forwarded-For", "203.0.113.44")
+			if got := clientIP(req, tp4in6); got != "203.0.113.44" {
+				t.Errorf("peer %s with IPv4-mapped IPv6 CIDR: got %q, want 203.0.113.44", peer, got)
+			}
+		}
+	})
+
+	t.Run("zoned IPv6 RemoteAddr is rejected cleanly", func(t *testing.T) {
+		tp6 := parseTrustedProxies("fe80::/10")
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = "[fe80::1%eth0]:1234"
+		req.Header.Set("X-Forwarded-For", "203.0.113.77")
+		if got := clientIP(req, tp6); got != "[fe80::1%eth0]:1234" {
+			t.Errorf("zoned RemoteAddr should not match trustedProxies: got %q", got)
+		}
+	})
 }
 
 func TestClientIP_FallsBackToRemoteAddr(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.RemoteAddr = "198.51.100.7:54321"
-	if got := clientIP(req); got != "198.51.100.7" {
+	if got := clientIP(req, nil); got != "198.51.100.7" {
 		t.Errorf("clientIP() = %q, want 198.51.100.7 from RemoteAddr", got)
+	}
+}
+
+func TestCheckAuthRateLimit_UntrustedSpoofingUsesPeerIP(t *testing.T) {
+	limiter := newIPRateLimiterWithTrustedProxies(2, parseTrustedProxies("127.0.0.1"))
+	defer limiter.Close()
+
+	for i := 0; i < 2; i++ {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/sse", nil)
+		req.RemoteAddr = "203.0.113.50:4444"
+		req.Header.Set("X-Forwarded-For", "192.0.2."+string(rune('1'+i)))
+		if !checkAuthRateLimit(rec, req, limiter) {
+			t.Fatalf("attempt %d unexpectedly blocked", i+1)
+		}
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/sse", nil)
+	req.RemoteAddr = "203.0.113.50:4444"
+	req.Header.Set("X-Forwarded-For", "192.0.2.99")
+	if checkAuthRateLimit(rec, req, limiter) || rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("3rd attempt from same untrusted peer with spoofed XFF must be 429, got code=%d", rec.Code)
+	}
+}
+
+func TestIPRateLimiter_CapsBucketsSweepingExpiredFirst(t *testing.T) {
+	nowWindow := time.Now().Unix() / 60
+	l := &ipRateLimiter{
+		buckets: map[string]*ipBucket{
+			"192.0.2.1": {windowStart: nowWindow - 2, count: 1, seq: 1},
+			"192.0.2.2": {windowStart: nowWindow, count: 1, seq: 2},
+			"192.0.2.3": {windowStart: nowWindow, count: 1, seq: 3},
+		},
+		rpm:        5,
+		maxBuckets: 3,
+		nextSeq:    3,
+	}
+
+	// Inserting a 4th IP should sweep expired 192.0.2.1 first and preserve active 192.0.2.2 & 192.0.2.3.
+	if !l.allow("192.0.2.4") {
+		t.Fatal("expected allow for 192.0.2.4")
+	}
+	if len(l.buckets) != 3 {
+		t.Fatalf("len(buckets) = %d, want 3", len(l.buckets))
+	}
+	if _, ok := l.buckets["192.0.2.1"]; ok {
+		t.Error("expired bucket 192.0.2.1 should have been swept first")
+	}
+	if _, ok := l.buckets["192.0.2.2"]; !ok {
+		t.Error("active bucket 192.0.2.2 was evicted prematurely instead of expired bucket")
+	}
+
+	// When all buckets are active, inserting another evicts the oldest active bucket (seq 2 -> 192.0.2.2).
+	if !l.allow("192.0.2.5") {
+		t.Fatal("expected allow for 192.0.2.5")
+	}
+	if len(l.buckets) != 3 {
+		t.Fatalf("len(buckets) = %d, want 3", len(l.buckets))
+	}
+	if _, ok := l.buckets["192.0.2.2"]; ok {
+		t.Error("oldest active bucket 192.0.2.2 should have been evicted at cap")
+	}
+	if _, ok := l.buckets["192.0.2.5"]; !ok {
+		t.Error("newly inserted bucket 192.0.2.5 missing")
+	}
+}
+
+func TestIPRateLimiter_CloseStopsLoopIdempotently(t *testing.T) {
+	l := newIPRateLimiter(10)
+	l.Close()
+	l.Close()
+	select {
+	case <-l.stopCh:
+	default:
+		t.Error("expected stopCh to be closed after Close()")
 	}
 }
 

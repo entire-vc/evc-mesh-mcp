@@ -1,8 +1,10 @@
 package main
 
 import (
+	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -22,6 +24,88 @@ import (
 // MESH_MCP_AUTH_FAIL_RPM; 0 or negative disables limiting entirely.
 const defaultAuthFailRPM = 20
 
+// defaultMaxRateLimitBuckets caps the number of tracked IP buckets in
+// ipRateLimiter so a flood of distinct source IPs cannot grow memory
+// without bound between background sweeps.
+const defaultMaxRateLimitBuckets = 10000
+
+// trustedProxies holds parsed IP/CIDR entries from MESH_MCP_TRUSTED_PROXIES.
+// Empty/nil trusts no proxies and causes forwarding headers to be ignored.
+type trustedProxies struct {
+	prefixes []netip.Prefix
+}
+
+// parseTrustedProxies parses a comma-separated list of IPs and/or CIDRs.
+// Invalid entries are logged as warnings and ignored; parsing never fails open.
+func parseTrustedProxies(raw string) *trustedProxies {
+	var prefixes []netip.Prefix
+	for _, part := range strings.Split(raw, ",") {
+		entry := strings.TrimSpace(part)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, "/") {
+			p, err := netip.ParsePrefix(entry)
+			if err != nil {
+				log.Printf("WARNING: ignoring invalid MESH_MCP_TRUSTED_PROXIES CIDR %q: %v", entry, err)
+				continue
+			}
+			p = p.Masked()
+			if p.Addr().Is4In6() && p.Bits() >= 96 {
+				p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96).Masked()
+			}
+			prefixes = append(prefixes, p)
+			continue
+		}
+		addr, err := netip.ParseAddr(entry)
+		if err != nil || addr.Zone() != "" {
+			log.Printf("WARNING: ignoring invalid MESH_MCP_TRUSTED_PROXIES IP %q: %v", entry, err)
+			continue
+		}
+		unmapped := addr.Unmap()
+		prefixes = append(prefixes, netip.PrefixFrom(unmapped, unmapped.BitLen()))
+	}
+	return &trustedProxies{prefixes: prefixes}
+}
+
+func (tp *trustedProxies) contains(ip netip.Addr) bool {
+	if tp == nil || len(tp.prefixes) == 0 || !ip.IsValid() {
+		return false
+	}
+	unmapped := ip.Unmap()
+	for _, p := range tp.prefixes {
+		if p.Contains(ip) || p.Contains(unmapped) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseRemoteAddrIP extracts the peer IP address from r.RemoteAddr.
+func parseRemoteAddrIP(remoteAddr string) (netip.Addr, string) {
+	s := strings.TrimSpace(remoteAddr)
+	if s == "" {
+		return netip.Addr{}, ""
+	}
+	if ap, err := netip.ParseAddrPort(s); err == nil {
+		if ap.Addr().Zone() != "" {
+			return netip.Addr{}, s
+		}
+		ip := ap.Addr().Unmap()
+		return ip, ip.String()
+	}
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		s = host
+	}
+	s = strings.TrimPrefix(s, "[")
+	s = strings.TrimSuffix(s, "]")
+	if ip, err := netip.ParseAddr(s); err == nil && ip.Zone() == "" {
+		ip = ip.Unmap()
+		return ip, ip.String()
+	}
+	return netip.Addr{}, s
+}
+
 // ipRateLimiter is an in-memory, fixed-window (1 minute), per-IP counter
 // gating HTTP requests that need to authenticate a not-yet-cached agent
 // key. It exists because the Streamable HTTP transport re-authenticates on
@@ -32,28 +116,68 @@ const defaultAuthFailRPM = 20
 // (see GetOrAuthenticate's negTTL comment for the same problem approached
 // from the caching side).
 type ipRateLimiter struct {
-	mu      sync.Mutex
-	buckets map[string]*ipBucket
-	rpm     int
+	mu         sync.Mutex
+	buckets    map[string]*ipBucket
+	rpm        int
+	maxBuckets int
+	trusted    *trustedProxies
+	nextSeq    uint64
+	stopCh     chan struct{}
+	closeOnce  sync.Once
 }
 
 type ipBucket struct {
 	windowStart int64 // time.Now().Unix() / 60
 	count       int
+	seq         uint64
 }
 
-// newIPRateLimiter builds a limiter and, when rpm > 0, starts a background
-// goroutine that evicts buckets idle for more than 2 minutes — otherwise a
-// stream of distinct source IPs (exactly the traffic this limiter exists to
-// bound) would grow `buckets` without limit. rpm <= 0 means "disabled":
-// allow() always returns true and nothing is tracked, so
-// MESH_MCP_AUTH_FAIL_RPM=0 is a clean escape hatch without a redeploy.
+// newIPRateLimiter builds a limiter with no trusted proxies and, when rpm > 0,
+// starts a background goroutine that evicts idle buckets until Close is called.
+// rpm <= 0 means "disabled": allow() always returns true and nothing is tracked,
+// so MESH_MCP_AUTH_FAIL_RPM=0 is a clean escape hatch without a redeploy.
 func newIPRateLimiter(rpm int) *ipRateLimiter {
-	l := &ipRateLimiter{buckets: make(map[string]*ipBucket), rpm: rpm}
+	return newIPRateLimiterWithTrustedProxies(rpm, nil)
+}
+
+func newIPRateLimiterWithTrustedProxies(rpm int, trusted *trustedProxies) *ipRateLimiter {
+	l := &ipRateLimiter{
+		buckets:    make(map[string]*ipBucket),
+		rpm:        rpm,
+		maxBuckets: defaultMaxRateLimitBuckets,
+		trusted:    trusted,
+		stopCh:     make(chan struct{}),
+	}
 	if rpm > 0 {
 		go l.evictIdleLoop()
 	}
 	return l
+}
+
+// Close stops the background eviction goroutine cleanly.
+func (l *ipRateLimiter) Close() {
+	if l == nil {
+		return
+	}
+	l.closeOnce.Do(func() {
+		if l.stopCh != nil {
+			close(l.stopCh)
+		}
+	})
+}
+
+func (l *ipRateLimiter) bucketCap() int {
+	if l.maxBuckets > 0 {
+		return l.maxBuckets
+	}
+	return defaultMaxRateLimitBuckets
+}
+
+func (l *ipRateLimiter) clientIP(r *http.Request) string {
+	if l == nil {
+		return clientIP(r, nil)
+	}
+	return clientIP(r, l.trusted)
 }
 
 // allow reports whether ip is still within its per-minute budget. Counts
@@ -67,13 +191,49 @@ func (l *ipRateLimiter) allow(ip string) bool {
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.buckets == nil {
+		l.buckets = make(map[string]*ipBucket)
+	}
 	b, ok := l.buckets[ip]
-	if !ok || b.windowStart != window {
-		b = &ipBucket{windowStart: window}
+	if !ok {
+		l.evictForCapLocked(window)
+		l.nextSeq++
+		b = &ipBucket{windowStart: window, seq: l.nextSeq}
+		l.buckets[ip] = b
+	} else if b.windowStart != window {
+		l.nextSeq++
+		b = &ipBucket{windowStart: window, seq: l.nextSeq}
 		l.buckets[ip] = b
 	}
 	b.count++
 	return b.count <= l.rpm
+}
+
+func (l *ipRateLimiter) evictForCapLocked(window int64) {
+	capLimit := l.bucketCap()
+	if len(l.buckets) < capLimit {
+		return
+	}
+	for k, b := range l.buckets {
+		if b.windowStart < window {
+			delete(l.buckets, k)
+		}
+	}
+	for len(l.buckets) >= capLimit {
+		var oldestKey string
+		var oldestBucket *ipBucket
+		for k, b := range l.buckets {
+			if oldestBucket == nil || b.windowStart < oldestBucket.windowStart ||
+				(b.windowStart == oldestBucket.windowStart && b.seq < oldestBucket.seq) {
+				oldestKey = k
+				oldestBucket = b
+			}
+		}
+		if oldestBucket == nil {
+			break
+		}
+		delete(l.buckets, oldestKey)
+	}
 }
 
 // over reports whether ip has already used up its budget for the current
@@ -94,42 +254,68 @@ func (l *ipRateLimiter) over(ip string) bool {
 func (l *ipRateLimiter) evictIdleLoop() {
 	ticker := time.NewTicker(5 * time.Minute)
 	defer ticker.Stop()
-	for range ticker.C {
-		cutoff := time.Now().Unix()/60 - 2
-		l.mu.Lock()
-		for ip, b := range l.buckets {
-			if b.windowStart < cutoff {
-				delete(l.buckets, ip)
+	for {
+		select {
+		case <-l.stopCh:
+			return
+		case <-ticker.C:
+			cutoff := time.Now().Unix()/60 - 2
+			l.mu.Lock()
+			for ip, b := range l.buckets {
+				if b.windowStart < cutoff {
+					delete(l.buckets, ip)
+				}
 			}
+			l.mu.Unlock()
 		}
-		l.mu.Unlock()
 	}
 }
 
-// clientIP resolves the real client address for a request that reached this
-// process through Caddy on the host's loopback interface — r.RemoteAddr is
-// always 127.0.0.1 there, never the actual caller. Caddy's own
-// `trusted_proxies` config (reverse-proxy config)
-// resolves the true client at the edge from the upstream X-Forwarded-For and
-// forwards it downstream; this reads the FIRST entry (the original client,
-// per the standard leftmost-is-origin convention for X-Forwarded-For — each
-// hop appends itself, none of them prepend). Falls back to RemoteAddr for a
-// direct/dev connection with no proxy in front (e.g. `go run . --transport
-// sse` locally, or a unit test's httptest.Server).
-func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if first := strings.TrimSpace(strings.SplitN(xff, ",", 2)[0]); first != "" {
-			return first
+// clientIP resolves the caller IP address from r.
+// Forwarding headers (X-Forwarded-For, X-Real-Ip) are honoured ONLY when the
+// direct peer IP from r.RemoteAddr is in trusted; otherwise they are ignored
+// completely so an untrusted client cannot spoof its rate-limit identity.
+// When peer IS trusted, X-Forwarded-For is scanned from right to left,
+// skipping any trusted proxy IPs and returning the rightmost untrusted valid
+// IP (falling back to X-Real-Ip if a valid IP, else the peer IP).
+func clientIP(r *http.Request, trusted *trustedProxies) string {
+	if r == nil {
+		return ""
+	}
+	peerAddr, peerStr := parseRemoteAddrIP(r.RemoteAddr)
+	if !trusted.contains(peerAddr) {
+		return peerStr
+	}
+
+	xffValues := r.Header.Values("X-Forwarded-For")
+	for hi := len(xffValues) - 1; hi >= 0; hi-- {
+		parts := strings.Split(xffValues[hi], ",")
+		for pi := len(parts) - 1; pi >= 0; pi-- {
+			entry := strings.TrimSpace(parts[pi])
+			if entry == "" {
+				continue
+			}
+			ip, err := netip.ParseAddr(entry)
+			if err != nil || ip.Zone() != "" {
+				return peerStr
+			}
+			ip = ip.Unmap()
+			if trusted.contains(ip) {
+				continue
+			}
+			return ip.String()
 		}
 	}
+
 	if xrip := strings.TrimSpace(r.Header.Get("X-Real-Ip")); xrip != "" {
-		return xrip
+		if ip, err := netip.ParseAddr(xrip); err == nil && ip.Zone() == "" {
+			ip = ip.Unmap()
+			if !trusted.contains(ip) {
+				return ip.String()
+			}
+		}
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
+	return peerStr
 }
 
 // checkAuthRateLimit rejects a request whose source IP has exhausted its
@@ -141,7 +327,7 @@ func checkAuthRateLimit(w http.ResponseWriter, r *http.Request, limiter *ipRateL
 	if limiter == nil {
 		return true
 	}
-	if limiter.allow(clientIP(r)) {
+	if limiter.allow(limiter.clientIP(r)) {
 		return true
 	}
 	w.Header().Set("Retry-After", "60")

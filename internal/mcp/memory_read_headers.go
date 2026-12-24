@@ -5,7 +5,7 @@ package mcp
 // session and the card the session works on. This client marks its reads:
 //
 //	X-Mesh-Caller: agent_tool                         always
-//	X-Mesh-Task-Id: $MESH_RUNNER_TASK                 else task_id from $FIDDLER_STATE_FILE
+//	X-Mesh-Task-Id: $MESH_RUNNER_TASK                 else task_id from $MESH_RUNNER_STATE_FILE
 //	X-Mesh-Session-Id: $MESH_RUNNER_CHECKOUT_SESSION
 //
 // An empty value sends no header. The Runner exports both variables into the
@@ -47,7 +47,8 @@ const (
 	meshToolGetTask             = "get_task"
 
 	// The session variable, runnerCheckoutSessionEnv, is declared in idempotency.go.
-	runnerTaskEnv = "MESH_RUNNER_TASK"
+	runnerTaskEnv      = "MESH_RUNNER_TASK"
+	runnerStateFileEnv = "MESH_RUNNER_STATE_FILE"
 )
 
 type memoryReadKey struct{}
@@ -88,8 +89,8 @@ func applyMemoryReadHeaders(ctx context.Context, req *http.Request) {
 	req.Header.Set(memoryReadCallerHeader, memoryReadCallerAgentTool)
 	taskID := strings.TrimSpace(os.Getenv(runnerTaskEnv))
 	if taskID == "" {
-		fiddlerTask, _ := readFiddlerContext()
-		taskID = strings.TrimSpace(fiddlerTask)
+		runnerTask, _ := readRunnerContext()
+		taskID = strings.TrimSpace(runnerTask)
 	}
 	if taskID != "" {
 		req.Header.Set(memoryReadTaskHeader, taskID)

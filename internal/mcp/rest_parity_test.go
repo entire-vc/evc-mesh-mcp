@@ -51,7 +51,7 @@ func restEntities(taskID, projectID, docID, artifactID string) map[string]map[st
 		"artifact": {
 			"id": artifactID, "task_id": taskID, "name": "out.txt", "mime_type": "text/plain",
 			"size_bytes": 1, "storage_url": "", "download_path": "/api/v1/artifacts/" + artifactID + "/download",
-			"metadata": map[string]any{"tr_public_url": "https://docs.entire.vc/x"},
+			"metadata": map[string]any{"tr_public_url": "https://docs.example.com/x"},
 		},
 	}
 }

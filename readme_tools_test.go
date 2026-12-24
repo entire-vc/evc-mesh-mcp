@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"regexp"
 	"sort"
@@ -41,6 +42,8 @@ func TestREADMEToolTablesMatchServer(t *testing.T) {
 	readmeAdv := names(readme[fullStart : fullStart+1+end])
 
 	registered := func(profile string) map[string]bool {
+		t.Setenv("MESH_MCP_LEGACY_TOOL_ALIASES", "")
+		t.Setenv("MESH_MCP_LEGACY_DECISION_ALIAS", "")
 		out := map[string]bool{}
 		for n := range mcpserver.NewServer(mcpserver.ServerConfig{Profile: profile, SetupHint: "x"}).MCPServer().ListTools() {
 			out[n] = true
@@ -64,6 +67,15 @@ func TestREADMEToolTablesMatchServer(t *testing.T) {
 	}
 	if strings.Join(readmeAdv, ",") != strings.Join(wantAdv, ",") {
 		t.Errorf("README full-profile table:\n got  %v\n want %v", readmeAdv, wantAdv)
+	}
+
+	wantCoreHeading := fmt.Sprintf("## MCP Tools — Core Profile (%d)", len(wantCore))
+	if !strings.Contains(readme, wantCoreHeading) {
+		t.Errorf("README missing expected heading %q", wantCoreHeading)
+	}
+	wantFullHeading := fmt.Sprintf("## MCP Tools — Full Profile (adds %d more, %d total)", len(wantAdv), len(full))
+	if !strings.Contains(readme, wantFullHeading) {
+		t.Errorf("README missing expected heading %q", wantFullHeading)
 	}
 }
 
@@ -89,6 +101,8 @@ func TestToolDescriptionsMeetFloor(t *testing.T) {
 	}
 	const detailedMin = 60
 
+	t.Setenv("MESH_MCP_LEGACY_TOOL_ALIASES", "")
+	t.Setenv("MESH_MCP_LEGACY_DECISION_ALIAS", "")
 	tools := mcpserver.NewServer(mcpserver.ServerConfig{Profile: mcpserver.ProfileFull, SetupHint: "x"}).MCPServer().ListTools()
 	if len(tools) == 0 {
 		t.Fatal("no tools registered — the check would pass vacuously")

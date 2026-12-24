@@ -12,10 +12,8 @@ import (
 	mcpsdk "github.com/mark3labs/mcp-go/mcp"
 )
 
-// coreToolCount pins the size of the core profile. The doc comments in
-// server.go quote this number; they drifted out of date once already, and a
-// stale comment is how a tool ends up registered in the wrong profile.
-const coreToolCount = 36
+// coreToolCount pins the default core profile size documented in README.md.
+const coreToolCount = 39
 
 func TestCoreProfile_ExposesAddVCSLink(t *testing.T) {
 	server := NewServer(ServerConfig{Profile: ProfileCore})
@@ -25,7 +23,7 @@ func TestCoreProfile_ExposesAddVCSLink(t *testing.T) {
 		t.Fatal("add_vcs_link is not registered in the core profile — lightweight agents could not link a PR")
 	}
 	if len(tools) != coreToolCount {
-		t.Errorf("core profile registers %d tools, want %d — update the counts in the server.go doc comments",
+		t.Errorf("core profile registers %d tools, want %d — check the tool profiles documented in README.md",
 			len(tools), coreToolCount)
 	}
 }
