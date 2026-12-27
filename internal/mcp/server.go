@@ -210,7 +210,7 @@ func NewServer(cfg ServerConfig) *Server {
 		s.sharedResults = s.negotiateSharedResults()
 	}
 	if cfg.SessionReadCache {
-		s.readCache = newTaskReadCache()
+		s.readCache = newTaskReadCache(stdioTaskReadCacheMaxTasks, 0)
 	}
 
 	s.mcpServer = mcpserver.NewMCPServer(serverName, ServerVersion(), s.serverOptions(cfg)...)
@@ -228,9 +228,15 @@ func NewServer(cfg ServerConfig) *Server {
 
 // serverOptions returns the mcp-go options shared by every transport.
 func (s *Server) serverOptions(cfg ServerConfig) []mcpserver.ServerOption {
+	hooks := clientInfoHooks(s.profile, s.getSession)
+	hooks.AddAfterInitialize(func(ctx context.Context, _ any, _ *mcpsdk.InitializeRequest, _ *mcpsdk.InitializeResult) {
+		if issue, ok := ctx.Value(httpTaskReadInitializeKey{}).(func()); ok {
+			issue()
+		}
+	})
 	opts := []mcpserver.ServerOption{
 		mcpserver.WithToolCapabilities(false),
-		mcpserver.WithHooks(clientInfoHooks(s.profile, s.getSession)),
+		mcpserver.WithHooks(hooks),
 		mcpserver.WithTitle("EVC Mesh"),
 		mcpserver.WithWebsiteURL("https://github.com/entire-vc/evc-mesh-mcp"),
 	}
@@ -357,7 +363,7 @@ func (s *Server) registerCoreTools() {
 	), s.tracked("list_tasks", s.handleListTasks))
 
 	s.addTool(mcpsdk.NewTool("get_task",
-		mcpsdk.WithDescription("Get task details: compact decision fields, active human_gate=true and status slug; descriptions and ordinary comment bodies are always complete. Comment IDs support reply/after; timestamps are UTC to the minute. Known automation comments are one-line summaries (include_auto=true restores their complete bodies). full=true restores non-capability REST fields. If status lookup is unavailable, status_id and an explicit status_lookup_error remain. Comments return the newest comments_limit entries (default 5, max 200) with pagination markers. since=RFC3339 (from task.updated_at) skips an unchanged task and older comments. In a stdio session a repeat read of the same card returns only what changed since that session last read it (unchanged card: stub with task_changed=false; unchanged description omitted with description_unchanged=true; comments already returned are dropped, counted in comments_already_shown); full=true always returns everything."),
+		mcpsdk.WithDescription("Get task details: compact decision fields, active human_gate=true and status slug; descriptions and ordinary comment bodies are always complete. Comment IDs support reply/after; timestamps are UTC to the minute. Known automation comments are one-line summaries (include_auto=true restores their complete bodies). full=true restores non-capability REST fields. If status lookup is unavailable, status_id and an explicit status_lookup_error remain. Comments return the newest comments_limit entries (default 5, max 200) with pagination markers. since=RFC3339 (from task.updated_at) skips an unchanged task and older comments. In a stdio or session-aware Streamable HTTP session a repeat read of the same card returns only what changed since that session last read it (unchanged card: stub with task_changed=false; unchanged description omitted with description_unchanged=true; comments already returned are dropped, counted in comments_already_shown); full=true always returns everything."),
 		mcpsdk.WithString("task_id", mcpsdk.Required(), mcpsdk.Description("Task ID (full UUID or 6–12 char hex short-ID prefix).")),
 		mcpsdk.WithString("since", mcpsdk.Description("RFC3339 timestamp from an earlier call in this session (e.g. that response's task.updated_at, or your own last-call time). With it: include_comments returns only comments created after it, and the full task body (description and the rest) is included only if the task's own updated_at is after it too — the response then carries task_changed=true/false so you always know which you got, and a trimmed stub (id/status/assignee_name/updated_at in compact reads; status_id plus status_lookup_error if lookup fails, or the original status_id and assignee fields with full=true) instead of the full task when nothing changed, to avoid re-paying for the same ~5k tokens on a repeat call. Omit for the unfiltered default: full task body, but the comment tail still obeys comments_limit (default 5, max 200) — a longer thread needs list_comments paging.")),
 		mcpsdk.WithBoolean("full", mcpsdk.Description("Return the task (full description, non-capability fields, whole inline comments) instead of the compact view (default false)."), mcpsdk.DefaultBool(false)),

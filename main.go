@@ -421,12 +421,14 @@ func buildSSEMuxes(cfg sseMuxConfig) (mainMux *http.ServeMux, metricsMux *http.S
 
 	streamOpts := []sdkserver.StreamableHTTPOption{
 		sdkserver.WithStateLess(true),
-		sdkserver.WithHTTPContextFunc(sseContextFunc),
+		sdkserver.WithHTTPContextFunc(func(ctx context.Context, r *http.Request) context.Context {
+			return mcpserver.ContextWithRESTClient(ctx, cfg.srvRegistry.GetClient(extractAgentKeyFromRequest(r)))
+		}),
 	}
 	fullHTTP := sdkserver.NewStreamableHTTPServer(cfg.fullSrv.MCPServer(), streamOpts...)
 	coreHTTP := sdkserver.NewStreamableHTTPServer(cfg.coreSrv.MCPServer(), streamOpts...)
-	mux.Handle(streamablePath, requireCredential(cfg.sessionCache, cfg.authLimiter, "streamable", cfg.oauth, profileFull, fullHTTP))
-	mux.Handle(coreBasePath, requireCredential(cfg.sessionCache, cfg.authLimiter, "streamable core", cfg.oauth, profileCore, coreHTTP))
+	mux.Handle(streamablePath, requireCredential(cfg.sessionCache, cfg.authLimiter, "streamable", cfg.oauth, profileFull, mcpserver.WithHTTPTaskReadSessions(fullHTTP)))
+	mux.Handle(coreBasePath, requireCredential(cfg.sessionCache, cfg.authLimiter, "streamable core", cfg.oauth, profileCore, mcpserver.WithHTTPTaskReadSessions(coreHTTP)))
 
 	mux.Handle(protectedResourceWellKnown, cfg.oauth.handler())
 	mux.Handle(protectedResourceWellKnown+"/", cfg.oauth.handler())
@@ -747,8 +749,8 @@ const streamablePath = "/mcp"
 // be nil to disable the rate-limit check (e.g. in a test that isn't
 // exercising it).
 //
-// The Streamable HTTP endpoints are stateless, so the key travels with every
-// request. They accept it from headers only: a key in the query string would
+// The key travels with every Streamable HTTP request. These endpoints
+// accept it from headers only: a key in the query string would
 // be repeated in every request URL, where proxies and tools tend to log it.
 // (The legacy SSE connect step keeps the query fallback for EventSource.)
 func requireAgentKey(cache *agentSessionCache, limiter *ipRateLimiter, what string, next http.Handler) http.Handler {
@@ -798,7 +800,8 @@ func requireCredential(cache *agentSessionCache, limiter *ipRateLimiter, what st
 		} else if !cache.peekValid(key) && !checkAuthRateLimit(w, r, limiter) {
 			return
 		}
-		if _, err := cache.GetOrAuthenticate(r.Context(), key); err != nil {
+		session, err := cache.GetOrAuthenticate(r.Context(), key)
+		if err != nil {
 			log.Printf("%s auth failed for key %s...: %v", what, safeKeyPrefix(key), err)
 			if viaOAuth {
 				if !isCredentialRejection(err) {
@@ -814,7 +817,7 @@ func requireCredential(cache *agentSessionCache, limiter *ipRateLimiter, what st
 			http.Error(w, "Authentication failed", http.StatusForbidden)
 			return
 		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(mcpserver.ContextWithSession(r.Context(), session)))
 	})
 }
 
