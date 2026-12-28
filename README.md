@@ -166,9 +166,8 @@ SSE mode serves **two profiles simultaneously** on different paths:
 | `/sse` + `/message` | full | All 94 tools (backward compatible) |
 | `/core/sse` + `/core/message` | core | 39 essential tools |
 
-The same process also serves the **Streamable HTTP** transport (stateless, one
-agent key per request, sent in the `Authorization: Bearer` or `X-Agent-Key`
-header — the query parameter is refused there):
+The same process also serves **Streamable HTTP**. Send an agent key on each
+request in the `Authorization: Bearer` or `X-Agent-Key` header.
 
 | Path | Profile |
 |------|---------|
@@ -180,6 +179,48 @@ Authentication per connection via:
 - `X-Agent-Key: agk_...` header
 - `?agent_key=agk_...` query parameter (SSE connect only)
 - `Authorization: Bearer mot_...` — an OAuth access token issued by your Mesh instance (see below); the header only, never the query string, and on the Streamable HTTP endpoints only (SSE connections need an agent key)
+
+### Shared local Streamable HTTP daemon for multi-agent hosts
+
+Start one process on the host's loopback interface:
+
+```bash
+MESH_API_URL=https://your-mesh-instance.example.com \
+MESH_MCP_HOST=127.0.0.1 MESH_MCP_PORT=8081 \
+evc-mesh-mcp --transport sse
+```
+
+Set `MESH_AGENT_KEY` in each client's environment to that agent's own key.
+Point clients at `http://127.0.0.1:8081/mcp` (full) or
+`http://127.0.0.1:8081/core` (core) and map that environment variable to the
+`X-Agent-Key` header. For example, in [Codex configuration](https://learn.chatgpt.com/docs/config-file/config-reference):
+
+```toml
+[mcp_servers.mesh]
+url = "http://127.0.0.1:8081/mcp"
+env_http_headers = { "X-Agent-Key" = "MESH_AGENT_KEY" }
+```
+
+Clients using a session-based MCP protocol version receive `Mcp-Session-Id`
+on `initialize` and send it back on subsequent requests to the same endpoint.
+Repeated `get_task` reads can omit unchanged fields and comments already shown.
+Pass `full=true` to skip automatic deltas, or `since` to request an explicit
+timestamp-based delta. The cache is isolated by session ID, agent and workspace.
+Each endpoint retains up to 128 sessions, with a one-hour lifetime from
+initialization and up to 32 remembered tasks per session. The least recently
+used session or task is evicted at capacity.
+
+Requests without a session ID and MCP protocol versions from `2026-07-28`
+onward use stateless reads. Expired, evicted, and unknown IDs, including
+IDs from before a daemon restart, also get stateless reads. A new
+`initialize` restores automatic deltas for session-based clients.
+
+Set client options in the daemon's environment. `RECALL_GRAPH_ENABLED`
+controls graph neighbors in recall. `MESH_MCP_LEGACY_TOOL_ALIASES` and
+`MESH_MCP_LEGACY_DECISION_ALIAS` control alias registration at startup.
+`MESH_MCP_DECIDER_USERNAME` controls the recorded decision attribution, with
+the workspace owner as the default. These settings apply to all clients
+of the process.
 
 ### OAuth (remote connectors)
 

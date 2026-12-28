@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"container/list"
 	"crypto/sha256"
 	"encoding/json"
 	"sync"
@@ -13,16 +14,19 @@ import (
 // 1.97M of them unchanged descriptions — while only 93 of 1934 calls passed
 // `since`. The explicit `since` never caught on, so the server tracks it.
 //
-// Enabled only for stdio, where one process serves exactly one client
-// session; an SSE/HTTP server is shared by many clients and must not decide
-// what a caller has already seen. full=true and an explicit since bypass it.
+// Stdio owns one cache per process. Streamable HTTP uses a bounded cache
+// per authenticated MCP session. full=true and an explicit since bypass it.
 type taskReadCache struct {
-	mu    sync.Mutex
-	tasks map[string]*taskReadMemo
+	mu          sync.Mutex
+	tasks       map[string]*list.Element
+	lru         list.List
+	maxTasks    int
+	maxComments int
 }
 
 // taskReadMemo is what the session has seen of one task.
 type taskReadMemo struct {
+	taskID  string
 	taskSig [32]byte // compact task object as last returned
 	descSig [32]byte // description as last returned
 	hasDesc bool
@@ -33,16 +37,15 @@ type taskReadMemo struct {
 	commentsFull    map[string]struct{}
 }
 
-// taskReadCacheMaxTasks bounds memory in a long session: past it the cache
-// starts over, which only costs one more full read per card.
-const taskReadCacheMaxTasks = 2000
+// stdioTaskReadCacheMaxTasks bounds the number of remembered tasks in stdio.
+const stdioTaskReadCacheMaxTasks = 2000
 
 // taskUnchangedNote tells the caller why the card came back as a stub and how
 // to get it whole again (e.g. after its own context was compacted).
 const taskUnchangedNote = "unchanged since your earlier get_task of this card in this session: description and other fields omitted; full=true returns the whole card"
 
-func newTaskReadCache() *taskReadCache {
-	return &taskReadCache{tasks: map[string]*taskReadMemo{}}
+func newTaskReadCache(maxTasks, maxComments int) *taskReadCache {
+	return &taskReadCache{tasks: make(map[string]*list.Element), maxTasks: maxTasks, maxComments: maxComments}
 }
 
 func jsonSig(v any) [32]byte {
@@ -71,10 +74,11 @@ func (c *taskReadCache) plan(taskID string) *taskReadPlan {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	p := &taskReadPlan{cache: c, taskID: taskID}
-	if memo := c.tasks[taskID]; memo != nil {
-		cp := *memo
-		cp.commentsSummary = cloneIDSet(memo.commentsSummary)
-		cp.commentsFull = cloneIDSet(memo.commentsFull)
+	if elem := c.tasks[taskID]; elem != nil {
+		c.lru.MoveToFront(elem)
+		cp := *elem.Value.(*taskReadMemo)
+		cp.commentsSummary = cloneIDSet(cp.commentsSummary)
+		cp.commentsFull = cloneIDSet(cp.commentsFull)
 		p.prior = &cp
 	}
 	return p
@@ -155,14 +159,20 @@ func (p *taskReadPlan) commit() {
 	c := p.cache
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	memo := c.tasks[p.taskID]
-	if memo == nil {
-		if len(c.tasks) >= taskReadCacheMaxTasks {
-			c.tasks = map[string]*taskReadMemo{}
+	elem := c.tasks[p.taskID]
+	if elem == nil {
+		if len(c.tasks) >= c.maxTasks {
+			oldest := c.lru.Back()
+			delete(c.tasks, oldest.Value.(*taskReadMemo).taskID)
+			c.lru.Remove(oldest)
 		}
-		memo = &taskReadMemo{commentsSummary: map[string]struct{}{}, commentsFull: map[string]struct{}{}}
-		c.tasks[p.taskID] = memo
+		elem = c.lru.PushFront(&taskReadMemo{
+			taskID: p.taskID, commentsSummary: map[string]struct{}{}, commentsFull: map[string]struct{}{},
+		})
+		c.tasks[p.taskID] = elem
 	}
+	c.lru.MoveToFront(elem)
+	memo := elem.Value.(*taskReadMemo)
 	if p.taskSet {
 		memo.taskSig, memo.descSig, memo.hasDesc = p.taskSig, p.descSig, p.hasDesc
 	}
@@ -170,7 +180,15 @@ func (p *taskReadPlan) commit() {
 	if p.includeAuto {
 		set = memo.commentsFull
 	}
-	for _, id := range p.shownIDs {
+	// Forget older comment history when it no longer fits. A forgotten ID
+	// can only cause a comment to be sent again.
+	if c.maxComments > 0 && len(set)+len(p.shownIDs) > c.maxComments {
+		clear(set)
+	}
+	for i, id := range p.shownIDs {
+		if c.maxComments > 0 && i == c.maxComments {
+			break
+		}
 		set[id] = struct{}{}
 	}
 }

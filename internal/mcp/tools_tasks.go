@@ -222,20 +222,16 @@ func (s *Server) handleGetTask(ctx context.Context, request mcpsdk.CallToolReque
 
 	resp := map[string]any{}
 
-	// Without `since`, behave exactly as before: the full task, every call.
-	// With it, the caller already paid for the static fields (description
-	// and the rest) in an earlier call this session — only repay that cost
-	// when the task's own updated_at proves something on it actually
-	// changed; otherwise hand back task_changed=false and a trimmed stub
-	// instead of the full object. 1004 of 4940 get_task calls 23-26.09 were
-	// a repeat of the same task in the same session, paying full price for
-	// zero new information.
-	// Without either, a stdio session's repeat read of the same card returns
-	// only what changed since this session last read it (taskReadCache);
-	// full=true always returns everything.
+	// Explicit since and full reads bypass automatic session deltas.
 	var readCache *taskReadPlan
-	if s.readCache != nil && !full && !sinceSet {
-		readCache = s.readCache.plan(resolvedID)
+	if !full && !sinceSet {
+		cache := s.readCache
+		if cache == nil {
+			cache, _ = ctx.Value(httpTaskReadCacheKey{}).(*taskReadCache)
+		}
+		if cache != nil {
+			readCache = cache.plan(resolvedID)
+		}
 	}
 	if readCache != nil {
 		readCache.applyTask(task, resp)

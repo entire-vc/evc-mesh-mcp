@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	mcpserver "github.com/entire-vc/evc-mesh-mcp/internal/mcp"
@@ -99,5 +100,163 @@ func TestStreamableHTTP_AuthAndProfiles(t *testing.T) {
 	nFull, nCore := count(streamablePath), count(coreBasePath)
 	if nCore == 0 || nCore >= nFull {
 		t.Errorf("core=%d full=%d tools; core must be non-empty and strictly smaller", nCore, nFull)
+	}
+}
+
+func TestStreamableHTTPGetTaskDelta(t *testing.T) {
+	const taskID = "33333333-3333-3333-3333-333333333333"
+	const initMsg = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}`
+	for _, path := range []string{streamablePath, coreBasePath} {
+		t.Run(path, func(t *testing.T) {
+			var changed atomic.Bool
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				key := r.Header.Get("X-Agent-Key")
+				if key == "" {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				switch r.URL.Path {
+				case "/api/v1/agents/me":
+					agent, workspace := "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"
+					switch key {
+					case "agk_a", "agk_a_rotated":
+					case "agk_b":
+						agent = "44444444-4444-4444-4444-444444444444"
+					case "agk_other_workspace":
+						workspace = "55555555-5555-5555-5555-555555555555"
+					default:
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"id": agent, "workspace_id": workspace, "name": key, "agent_type": "agent"})
+				case "/api/v1/tasks/" + taskID:
+					title := "initial"
+					if changed.Load() {
+						title = "updated"
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"id": taskID, "title": title, "description": "task body", "status": "in_progress", "updated_at": "2026-01-01T00:00:00Z"})
+				case "/api/v1/tasks/" + taskID + "/comments":
+					_, _ = io.WriteString(w, `{"items":[{"id":"comment-1","body":"comment body","created_at":"2026-01-01T00:00:00Z"}],"total_count":1}`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer api.Close()
+
+			cfg, _, _ := newTestSSEConfig(t, api.URL, "", "")
+			mux, _, closeSSE := buildSSEMuxes(cfg)
+			defer closeSSE()
+
+			request := func(handler http.Handler, method, key, session, body string) *httptest.ResponseRecorder {
+				t.Helper()
+				r := httptest.NewRequest(method, path, strings.NewReader(body))
+				r.Header.Set("Content-Type", "application/json")
+				r.Header.Set("Accept", "application/json, text/event-stream")
+				r.Header.Set("X-Agent-Key", key)
+				if session != "" {
+					r.Header.Set("Mcp-Session-Id", session)
+				}
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, r)
+				if w.Code != http.StatusOK {
+					t.Fatalf("%s: HTTP %d: %s", method, w.Code, w.Body)
+				}
+				return w
+			}
+
+			read := func(handler http.Handler, key, session, options string, modern bool) (map[string]any, map[string]any) {
+				t.Helper()
+				meta := ""
+				if modern {
+					meta = `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},`
+				}
+				body := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{` + meta + `"name":"get_task","arguments":{"task_id":"` + taskID + `","include_comments":true` + options + `}}}`
+				w := request(handler, http.MethodPost, key, session, body)
+				var rpc struct {
+					Result struct {
+						IsError bool
+						Content []struct{ Text string }
+					}
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &rpc); err != nil || rpc.Result.IsError || len(rpc.Result.Content) != 1 {
+					t.Fatalf("get_task: %s (decode: %v)", w.Body, err)
+				}
+				var result map[string]any
+				if err := json.Unmarshal([]byte(rpc.Result.Content[0].Text), &result); err != nil {
+					t.Fatal(err)
+				}
+				task, ok := result["task"].(map[string]any)
+				if !ok {
+					t.Fatalf("missing task: %v", result)
+				}
+				return result, task
+			}
+
+			checkFull := func(handler http.Handler, key, session, options string) {
+				t.Helper()
+				result, task := read(handler, key, session, options, false)
+				comments, _ := result["comments"].([]any)
+				if task["description"] != "task body" || len(comments) != 1 || result["task_changed"] != nil || result["comments_already_shown"] != nil {
+					t.Fatalf("expected full read: %v", result)
+				}
+			}
+
+			w := request(mux, http.MethodPost, "agk_a", "", initMsg)
+			session := w.Header().Get("Mcp-Session-Id")
+			if session == "" || !strings.Contains(w.Body.String(), "serverInfo") {
+				t.Fatalf("initialize must issue a session ID: %s", w.Body)
+			}
+			checkFull(mux, "agk_a", session, "")
+			result, task := read(mux, "agk_a_rotated", session, "", false)
+			if result["task_changed"] != false || result["comments_already_shown"] != float64(1) || task["description"] != nil {
+				t.Fatalf("expected unchanged delta: %v", result)
+			}
+
+			otherSession := request(mux, http.MethodPost, "agk_a", "", initMsg).Header().Get("Mcp-Session-Id")
+			if otherSession == "" || otherSession == session {
+				t.Fatalf("new handshake must issue a distinct session ID: %q", otherSession)
+			}
+			checkFull(mux, "agk_a", otherSession, "")
+
+			modern := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				r.Header.Set("Mcp-Protocol-Version", "2026-07-28")
+				r.Header.Set("Mcp-Method", "tools/call")
+				r.Header.Set("Mcp-Name", "get_task")
+				mux.ServeHTTP(w, r)
+			})
+			result, task = read(modern, "agk_a", session, "", true)
+			if task["description"] != "task body" || result["task_changed"] != nil || result["comments_already_shown"] != nil {
+				t.Fatalf("modern protocol must ignore legacy session ID: %v", result)
+			}
+
+			checkFull(mux, "agk_b", session, "")
+			checkFull(mux, "agk_other_workspace", session, "")
+			checkFull(mux, "agk_a", session, `,"full":true`)
+			checkFull(mux, "agk_a", "", "")
+			checkFull(mux, "agk_a", "", "")
+
+			result, _ = read(mux, "agk_a", session, `,"since":"2025-12-01T00:00:00Z"`, false)
+			if result["task_changed"] != true || result["comments_already_shown"] != nil {
+				t.Fatalf("expected explicit since response: %v", result)
+			}
+
+			changed.Store(true)
+			result, task = read(mux, "agk_a", session, "", false)
+			if result["task_changed"] != true || result["description_unchanged"] != true || task["title"] != "updated" || task["description"] != nil {
+				t.Fatalf("expected changed task delta: %v", result)
+			}
+
+			restarted, _, closeRestarted := buildSSEMuxes(cfg)
+			defer closeRestarted()
+			checkFull(restarted, "agk_a", session, "")
+
+			request(mux, http.MethodDelete, "agk_b", session, "")
+			result, _ = read(mux, "agk_a", session, "", false)
+			if result["task_changed"] != false {
+				t.Fatalf("agent B terminated agent A's cache: %v", result)
+			}
+			request(mux, http.MethodDelete, "agk_a", session, "")
+			checkFull(mux, "agk_a", session, "")
+		})
 	}
 }

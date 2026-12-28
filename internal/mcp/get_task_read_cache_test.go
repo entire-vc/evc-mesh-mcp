@@ -71,7 +71,7 @@ func readCacheServer(t *testing.T, cache bool) (*Server, *readCacheFixture, stri
 		session:    &AgentSession{AgentID: uuid.New(), WorkspaceID: uuid.New()},
 	}
 	if cache {
-		s.readCache = newTaskReadCache()
+		s.readCache = newTaskReadCache(stdioTaskReadCacheMaxTasks, 0)
 	}
 	return s, f, taskID
 }
